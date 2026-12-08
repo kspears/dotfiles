@@ -11,9 +11,9 @@ call, and from then on traffic passes straight through.
 
 The cache is refreshed whenever the real server starts. With no usable cache
 (the first launch, a changed command such as a version bump, or a client
-asking for a different protocol version) the server starts eagerly and the
-handshake passes through. If a refresh finds the lists changed, the client
-is sent a list_changed notification.
+asking for a different protocol version) the server starts during the
+handshake and the client gets its own answer. If a refresh finds the lists
+changed, the client is sent a list_changed notification.
 
 If the server fails to start (a declined prompt), the request gets a JSON-RPC
 error and the next request tries again. The server runs in its own process
@@ -27,6 +27,8 @@ Example, registering a server for Claude Code:
 """
 
 import argparse
+import copy
+import itertools
 import json
 import os
 import signal
@@ -34,9 +36,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 
-CACHE_DIR = os.path.join(os.path.expanduser("~/.cache"), "mcp-lazy")
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "mcp-lazy"
+)
 INTERNAL = "mcp-lazy:"
+INTERNAL_MARK = f'"{INTERNAL}'.encode()
+INITIALIZED = "notifications/initialized"
 # List method -> (capability that enables it, result key, change notification).
 LISTS = {
     "tools/list": ("tools", "tools", "notifications/tools/list_changed"),
@@ -62,21 +70,8 @@ def log(msg):
     print(f"mcp-lazy: {msg}", file=sys.stderr, flush=True)
 
 
-def send_raw(line):
-    try:
-        with out_lock:
-            sys.stdout.buffer.write(line + b"\n")
-            sys.stdout.buffer.flush()
-    except (BrokenPipeError, ValueError):
-        os._exit(0)
-
-
-def send(msg):
-    send_raw(json.dumps(msg, separators=(",", ":")).encode())
-
-
-def error(rid, message):
-    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": message}})
+def encode(msg):
+    return json.dumps(msg, separators=(",", ":")).encode() + b"\n"
 
 
 def parse(line):
@@ -87,21 +82,41 @@ def parse(line):
     return msg if isinstance(msg, dict) else None
 
 
+def with_newline(line):
+    return line if line.endswith(b"\n") else line + b"\n"
+
+
+def send_line(line):
+    try:
+        with out_lock:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    except (BrokenPipeError, ValueError):
+        os._exit(0)
+
+
+def send(msg):
+    send_line(encode(msg))
+
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def error(rid, message, code=-32603):
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+
 class Backend:
-    def __init__(self, command, on_exit, on_message):
-        self.command = command
+    def __init__(self, command, on_exit):
         self.on_exit = on_exit
-        self.on_message = on_message
-        self.proc = None
-        self.next_id = 0
-        self.waiters = {}
+        self.ids = itertools.count(1)
+        self.pending = {}
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
         self.dead = False
-
-    def start(self):
         self.proc = subprocess.Popen(
-            self.command,
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             # A process group, not a new session: `op` fails without its session.
@@ -109,40 +124,35 @@ class Backend:
         )
         threading.Thread(target=self._pump, daemon=True).start()
 
-    def write_raw(self, line):
+    def new_id(self):
+        return f"{INTERNAL}{next(self.ids)}"
+
+    def write_line(self, line):
         with self.stdin_lock:
-            self.proc.stdin.write(line + b"\n")
+            self.proc.stdin.write(line)
             self.proc.stdin.flush()
 
     def write(self, msg):
-        self.write_raw(json.dumps(msg, separators=(",", ":")).encode())
+        self.write_line(encode(msg))
 
     def request(self, method, params, timeout):
+        rid = self.new_id()
+        future = Future()
         with self.lock:
             if self.dead:
                 raise RuntimeError("the server exited")
-            self.next_id += 1
-            rid = f"{INTERNAL}{self.next_id}"
-            box = {"event": threading.Event()}
-            self.waiters[rid] = box
+            self.pending[rid] = future
         try:
             self.write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-            if not box["event"].wait(timeout):
-                raise RuntimeError(f"no reply to {method} within {timeout}s")
+            answer = future.result(timeout)
+        except FutureTimeout:
+            raise RuntimeError(f"no reply to {method} within {timeout}s") from None
         finally:
             with self.lock:
-                self.waiters.pop(rid, None)
-        reply = box.get("reply")
-        if reply is None:
-            raise RuntimeError(f"the server exited before answering {method}")
-        if "error" in reply:
-            raise RuntimeError(f"{method} failed: {reply['error'].get('message')}")
-        return reply.get("result", {})
-
-    def notify_id(self):
-        with self.lock:
-            self.next_id += 1
-            return f"{INTERNAL}{self.next_id}"
+                self.pending.pop(rid, None)
+        if "error" in answer:
+            raise RuntimeError(f"{method} failed: {answer['error'].get('message')}")
+        return answer.get("result", {})
 
     def stop(self):
         try:
@@ -161,36 +171,38 @@ class Backend:
             try:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                continue
+                pass
 
     def _pump(self):
         try:
             for line in self.proc.stdout:
-                line = line.strip()
-                if not line:
+                if line.isspace():
                     continue
-                msg = parse(line)
-                if msg is None and not line.startswith(b"["):
+                if line[:1] not in (b"{", b"["):
                     log(f"dropping a non-JSON line of {len(line)} bytes from the server")
-                    continue
-                if msg is not None:
-                    rid = msg.get("id")
-                    if isinstance(rid, str) and rid.startswith(INTERNAL) and "method" not in msg:
-                        with self.lock:
-                            box = self.waiters.get(rid)
-                        if box:
-                            box["reply"] = msg
-                            box["event"].set()
-                        continue
-                    self.on_message(self, msg)
-                send_raw(line)
+                elif INTERNAL_MARK not in line or not self._resolve(line):
+                    send_line(with_newline(line))
         except Exception as e:
             log(f"reading from the server failed: {e}")
         with self.lock:
             self.dead = True
-            for box in self.waiters.values():
-                box["event"].set()
+            pending = list(self.pending.values())
+        for future in pending:
+            if not future.done():
+                future.set_exception(RuntimeError("the server exited"))
         self.on_exit(self)
+
+    def _resolve(self, line):
+        """Take a reply to one of the proxy's own requests; False to forward it."""
+        msg = parse(line) or {}
+        rid = msg.get("id")
+        if "method" in msg or not (isinstance(rid, str) and rid.startswith(INTERNAL)):
+            return False
+        with self.lock:
+            future = self.pending.get(rid)
+        if future and not future.done():
+            future.set_result(msg)
+        return True
 
 
 class Proxy:
@@ -201,11 +213,7 @@ class Proxy:
         self.cache = self._load()
         self.backend = None
         self.live = False
-        self.stopping = False
         self.client_init = None
-        self.eager = False
-        self.eager_init_id = None
-        self.eager_init_result = None
         self.deferred = []
 
     def _load(self):
@@ -226,57 +234,34 @@ class Proxy:
             os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=f".{self.name}.")
             with os.fdopen(fd, "w") as f:
-                json.dump(cache, f, indent=2)
+                json.dump(cache, f, separators=(",", ":"))
             os.replace(tmp, self.path)
         except OSError as e:
             log(f"could not write the cache: {e}")
 
-    # Backend callbacks, on its reader thread.
-
     def _on_exit(self, backend):
-        if backend is self.backend and self.live and not self.stopping:
+        if backend is self.backend and self.live:
             log("server exited; exiting")
             os._exit(1)
 
-    def _on_message(self, backend, msg):
-        if backend is self.backend and self.eager_init_id is not None:
-            if msg.get("id") == self.eager_init_id and "result" in msg:
-                self.eager_init_result = msg["result"]
-                self.eager_init_id = None
-
-    # Starting the server.
-
-    def _spawn(self):
-        backend = Backend(self.command, self._on_exit, self._on_message)
-        backend.start()
+    def _start(self, params):
+        """Start the server and send it initialize; return its result."""
+        backend = Backend(self.command, self._on_exit)
         self.backend = backend
-        return backend
-
-    def _discard(self, backend):
-        if self.backend is backend:
-            self.backend = None
-        backend.stop()
-
-    def start_lazy(self):
-        """Start the server behind a client that already has the cached handshake."""
-        backend = self._spawn()
-        cached_version = self.cache["initialize"].get("protocolVersion")
-        params = dict(self.client_init, protocolVersion=cached_version)
         try:
-            init = backend.request("initialize", params, START_TIMEOUT)
-            backend.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            return backend.request("initialize", params, START_TIMEOUT)
         except Exception:
-            self._discard(backend)
+            self.backend = None
+            backend.stop()
             raise
-        if init.get("protocolVersion") != cached_version:
-            log(f"server answered protocol {init.get('protocolVersion')}, not {cached_version}")
+
+    def _go_live(self, init):
+        backend = self.backend
+        backend.write({"jsonrpc": "2.0", "method": INITIALIZED})
         self.live = True
         for msg in self.deferred:
-            backend.write(dict(msg, id=backend.notify_id()))
+            backend.write(dict(msg, id=backend.new_id()))
         self.deferred.clear()
-        self._refresh_later(backend, init)
-
-    def _refresh_later(self, backend, init):
         threading.Thread(target=self._refresh, args=(backend, init), daemon=True).start()
 
     def _refresh(self, backend, init):
@@ -295,9 +280,7 @@ class Proxy:
         if not old:
             return
         changed = {
-            LISTS[m][2]
-            for m in lists
-            if m in old["lists"] and old["lists"][m] != lists[m]
+            LISTS[m][2] for m in lists if m in old["lists"] and old["lists"][m] != lists[m]
         }
         for method in sorted(changed):
             send({"jsonrpc": "2.0", "method": method})
@@ -314,20 +297,22 @@ class Proxy:
             cursor = next_cursor
         raise RuntimeError(f"more than {MAX_PAGES} pages")
 
-    # Client messages, on the main thread.
-
     def _cached_init(self):
-        init = json.loads(json.dumps(self.cache["initialize"]))
-        for cap, _, _ in LISTS.values():
-            if isinstance(init.get("capabilities", {}).get(cap), dict):
-                init["capabilities"][cap]["listChanged"] = True
+        init = copy.deepcopy(self.cache["initialize"])
+        caps = init.get("capabilities", {})
+        for cap in {cap for cap, _, _ in LISTS.values()}:
+            if isinstance(caps.get(cap), dict):
+                caps[cap]["listChanged"] = True
         return init
 
     def handle(self, line):
-        msg = parse(line)
         if self.live:
-            self._forward(line, msg)
+            # The proxy sent the server its own initialized.
+            if INITIALIZED.encode() in line and (parse(line) or {}).get("method") == INITIALIZED:
+                return
+            self.backend.write_line(with_newline(line))
             return
+        msg = parse(line)
         if msg is None:
             return
         method, rid = msg.get("method"), msg.get("id")
@@ -337,57 +322,42 @@ class Proxy:
             return
         try:
             if method == "initialize":
-                self._initialize(line, msg)
+                self._initialize(rid, msg.get("params") or {})
             elif method == "ping":
-                send({"jsonrpc": "2.0", "id": rid, "result": {}})
+                reply(rid, {})
             elif self.client_init is None:
                 # Before initialize (e.g. server/discover), never start the
                 # server; clients fall back to initialize, as with older servers.
-                send({
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                })
-            elif self.cache and method in self.cache["lists"]:
-                send({"jsonrpc": "2.0", "id": rid, "result": self.cache["lists"][method]})
+                error(rid, f"Method not found: {method}", code=-32601)
+            elif method in self.cache["lists"]:
+                reply(rid, self.cache["lists"][method])
             elif method in DEFERRABLE:
                 self.deferred.append(msg)
-                send({"jsonrpc": "2.0", "id": rid, "result": {}})
-            elif self.cache is None:
-                error(rid, f"{self.name} is not initialized")
+                reply(rid, {})
             else:
                 log(f"starting {self.name} for {method}")
-                self.start_lazy()
-                self.backend.write_raw(line)
+                version = self.cache["initialize"].get("protocolVersion")
+                self._go_live(self._start(dict(self.client_init, protocolVersion=version)))
+                self.backend.write_line(with_newline(line))
         except Exception as e:
             log(f"could not start {self.name}: {e}")
             error(rid, f"mcp-lazy could not start {self.name}: {e}. Retry the call to try again.")
 
-    def _initialize(self, line, msg):
-        self.client_init = msg.get("params") or {}
-        wanted = self.client_init.get("protocolVersion")
-        if self.cache and self.cache["initialize"].get("protocolVersion") == wanted:
-            send({"jsonrpc": "2.0", "id": msg["id"], "result": self._cached_init()})
-            return
-        # No usable cache: start now and let the handshake pass through.
-        backend = self._spawn()
-        self.eager_init_id = msg["id"]
-        self.live = True
-        self.eager = True
-        backend.write_raw(line)
-
-    def _forward(self, line, msg):
-        self.backend.write_raw(line)
-        # On the eager path, fill the cache once the client's handshake is done.
-        method = msg.get("method") if msg else None
-        if self.eager and method == "notifications/initialized" and self.eager_init_result:
-            self.eager = False
-            self._refresh_later(self.backend, self.eager_init_result)
+    def _initialize(self, rid, params):
+        cached = self.cache and self.cache["initialize"].get("protocolVersion")
+        if cached and cached == params.get("protocolVersion"):
+            reply(rid, self._cached_init())
+        else:
+            # No usable cache: start now and answer with the server's own result.
+            init = self._start(params)
+            reply(rid, init)
+            self._go_live(init)
+        self.client_init = params
 
     def shutdown(self):
-        self.stopping = True
-        if self.backend:
-            self.backend.stop()
+        backend, self.backend = self.backend, None
+        if backend:
+            backend.stop()
 
 
 def main():
@@ -406,8 +376,7 @@ def main():
 
     signal.signal(signal.SIGTERM, on_term)
     for line in sys.stdin.buffer:
-        line = line.strip()
-        if line:
+        if not line.isspace():
             proxy.handle(line)
     proxy.shutdown()
 
