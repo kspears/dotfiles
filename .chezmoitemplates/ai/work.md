@@ -18,6 +18,13 @@
 - Treat the company AI Spellbook catalog as the source of truth for work skills.
 - When a skill is needed in both catalogs, maintain an independent copy in each instead of using cross-catalog inheritance.
 
+## Jira Tickets
+
+- Structure ticket descriptions as Summary, Scope (in scope / out of scope), Dependencies, and
+  Done when. This replaces the `jira-content-standards` description template.
+- Never include a proposed change, implementation approach, or solution steps. Describe the
+  problem, its boundaries, and the outcome; leave the how to the engineer and their agent.
+
 ## Personal Memory
 
 - ATLAS (`forge` MCP `memory_*` tools) is cluster-hosted and read both by the deployed ATLAS
