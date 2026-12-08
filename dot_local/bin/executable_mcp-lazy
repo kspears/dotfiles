@@ -5,7 +5,8 @@ Usage: mcp-lazy --name NAME -- COMMAND [ARGS...]
 
 Wrap a stdio MCP server whose startup is costly or interactive (an `op run`
 that raises a 1Password prompt, say). The client's handshake and list
-requests are answered from a cache at ~/.cache/mcp-lazy/NAME.json; the real
+requests are answered from a cache at $XDG_CACHE_HOME/mcp-lazy/NAME.json
+(~/.cache by default); the real
 server starts on the first request the cache cannot answer, such as a tool
 call, and from then on traffic passes straight through.
 
@@ -115,12 +116,15 @@ class Backend:
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
         self.dead = False
+        # A process group, not a new session: `op` fails without its session.
+        # preexec_fn is not thread-safe, so use it only where 3.11's
+        # process_group is unavailable.
+        if sys.version_info >= (3, 11):
+            group = {"process_group": 0}
+        else:
+            group = {"preexec_fn": os.setpgrp}
         self.proc = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            # A process group, not a new session: `op` fails without its session.
-            preexec_fn=os.setpgrp,
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **group
         )
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -222,7 +226,9 @@ class Proxy:
                 cache = json.load(f)
         except (OSError, ValueError):
             return None
-        if not isinstance(cache, dict) or not isinstance(cache.get("lists"), dict):
+        if not isinstance(cache, dict) or not all(
+            isinstance(cache.get(key), dict) for key in ("initialize", "lists")
+        ):
             return None
         if cache.get("command") != self.command:
             log("command changed since the cache was written; starting eagerly")
@@ -255,17 +261,19 @@ class Proxy:
             backend.stop()
             raise
 
-    def _go_live(self, init):
+    def _go_live(self, init, served_from_cache):
         backend = self.backend
         backend.write({"jsonrpc": "2.0", "method": INITIALIZED})
         self.live = True
         for msg in self.deferred:
             backend.write(dict(msg, id=backend.new_id()))
         self.deferred.clear()
-        threading.Thread(target=self._refresh, args=(backend, init), daemon=True).start()
+        args = (backend, init, self.client_init["protocolVersion"], served_from_cache)
+        threading.Thread(target=self._refresh, args=args, daemon=True).start()
 
-    def _refresh(self, backend, init):
+    def _refresh(self, backend, init, client_version, served_from_cache):
         caps = init.get("capabilities", {})
+        old = self.cache
         lists = {}
         for method, (cap, key, _) in LISTS.items():
             if cap not in caps:
@@ -273,11 +281,19 @@ class Proxy:
             try:
                 lists[method] = self._fetch_list(backend, method, key)
             except Exception as e:
-                log(f"not caching {method}: {e}")
-        old = self.cache
-        self.cache = {"command": self.command, "initialize": init, "lists": lists}
+                if old and method in old["lists"]:
+                    lists[method] = old["lists"][method]
+                log(f"could not refresh {method}: {e}")
+        self.cache = {
+            "command": self.command,
+            # What clients asked for, which can differ from what the server chose.
+            "client_version": client_version,
+            "initialize": init,
+            "lists": lists,
+        }
         self._save(self.cache)
-        if not old:
+        # Only a client that was given the cached lists needs telling.
+        if not served_from_cache:
             return
         changed = {
             LISTS[m][2] for m in lists if m in old["lists"] and old["lists"][m] != lists[m]
@@ -337,22 +353,26 @@ class Proxy:
             else:
                 log(f"starting {self.name} for {method}")
                 version = self.cache["initialize"].get("protocolVersion")
-                self._go_live(self._start(dict(self.client_init, protocolVersion=version)))
+                init = self._start(dict(self.client_init, protocolVersion=version))
+                self._go_live(init, served_from_cache=True)
                 self.backend.write_line(with_newline(line))
         except Exception as e:
             log(f"could not start {self.name}: {e}")
             error(rid, f"mcp-lazy could not start {self.name}: {e}. Retry the call to try again.")
 
     def _initialize(self, rid, params):
-        cached = self.cache and self.cache["initialize"].get("protocolVersion")
-        if cached and cached == params.get("protocolVersion"):
+        params = dict(params, protocolVersion=params.get("protocolVersion"))
+        cache = self.cache
+        cached = cache and cache.get("client_version", cache["initialize"].get("protocolVersion"))
+        if cached and cached == params["protocolVersion"]:
             reply(rid, self._cached_init())
-        else:
-            # No usable cache: start now and answer with the server's own result.
-            init = self._start(params)
-            reply(rid, init)
-            self._go_live(init)
+            self.client_init = params
+            return
+        # No usable cache: start now and answer with the server's own result.
+        init = self._start(params)
+        reply(rid, init)
         self.client_init = params
+        self._go_live(init, served_from_cache=False)
 
     def shutdown(self):
         backend, self.backend = self.backend, None
@@ -374,7 +394,8 @@ def main():
         proxy.shutdown()
         os._exit(0)
 
-    signal.signal(signal.SIGTERM, on_term)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_term)
     for line in sys.stdin.buffer:
         if not line.isspace():
             proxy.handle(line)
