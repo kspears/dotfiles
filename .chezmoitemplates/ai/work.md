@@ -27,14 +27,3 @@
   Done when. This replaces the `jira-content-standards` description template.
 - Never include a proposed change, implementation approach, or solution steps. Describe the
   problem, its boundaries, and the outcome; leave the how to the engineer and their agent.
-
-## Personal Memory
-
-- ATLAS (`forge` MCP `memory_*` tools) is cluster-hosted and read both by the deployed ATLAS
-  assistant and by any agent with the `forge` MCP server configured.
-- Save to ATLAS only when the fact is about Kevin personally (preferences, family, personal
-  context) *and* the deployed assistant would reference it. The exception is short-term
-  operational state with `expires_at` — ATLAS is the only store with expiry.
-- Default to agent-native memory or rules files. Promote to ATLAS deliberately, not reflexively:
-  every entry is a runtime cost for the assistant, not just session context.
-- Query ATLAS before answering about Kevin's preferences, family, or ongoing situations.
