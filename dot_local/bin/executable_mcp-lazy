@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""mcp-lazy — start a stdio MCP server only when it is first used.
+
+Usage: mcp-lazy --name NAME -- COMMAND [ARGS...]
+
+Wrap a stdio MCP server whose startup is costly or interactive (an `op run`
+that raises a 1Password prompt, say). The client's handshake and list
+requests are answered from a cache at $XDG_CACHE_HOME/mcp-lazy/NAME.json
+(~/.cache by default); the real
+server starts on the first request the cache cannot answer, such as a tool
+call, and from then on traffic passes straight through.
+
+The cache is refreshed whenever the real server starts. With no usable cache
+(the first launch, a changed command such as a version bump, or a client
+asking for a different protocol version) the server starts during the
+handshake and the client gets its own answer. If a refresh finds the lists
+changed, the client is sent a list_changed notification.
+
+If the server fails to start (a declined prompt), the request gets a JSON-RPC
+error and the next request tries again. The server runs in its own process
+group, so stopping it also stops anything it spawned (`op run`'s child).
+
+Example, registering a server for Claude Code:
+
+    claude mcp add -s user unifi-network -- ~/.local/bin/mcp-lazy \\
+        --name unifi-network -- /opt/homebrew/bin/op run \\
+        --env-file ~/.config/unifi/network.env -- uvx unifi-network-mcp==0.24.1
+"""
+
+import argparse
+import copy
+import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "mcp-lazy"
+)
+INTERNAL = "mcp-lazy:"
+INTERNAL_MARK = f'"{INTERNAL}'.encode()
+INITIALIZED = "notifications/initialized"
+# List method -> (capability that enables it, result key, change notification).
+LISTS = {
+    "tools/list": ("tools", "tools", "notifications/tools/list_changed"),
+    "prompts/list": ("prompts", "prompts", "notifications/prompts/list_changed"),
+    "resources/list": ("resources", "resources", "notifications/resources/list_changed"),
+    "resources/templates/list": (
+        "resources",
+        "resourceTemplates",
+        "notifications/resources/list_changed",
+    ),
+}
+# Client requests acknowledged locally before the server runs, then replayed.
+DEFERRABLE = {"logging/setLevel"}
+# Covers a human approving a credential prompt before the server answers.
+START_TIMEOUT = 300
+LIST_TIMEOUT = 60
+MAX_PAGES = 100
+
+out_lock = threading.Lock()
+
+
+def log(msg):
+    print(f"mcp-lazy: {msg}", file=sys.stderr, flush=True)
+
+
+def encode(msg):
+    return json.dumps(msg, separators=(",", ":")).encode() + b"\n"
+
+
+def parse(line):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
+def with_newline(line):
+    return line if line.endswith(b"\n") else line + b"\n"
+
+
+def send_line(line):
+    try:
+        with out_lock:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    except (BrokenPipeError, ValueError):
+        os._exit(0)
+
+
+def send(msg):
+    send_line(encode(msg))
+
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def error(rid, message, code=-32603):
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+
+class Backend:
+    def __init__(self, command, on_exit):
+        self.on_exit = on_exit
+        self.ids = itertools.count(1)
+        self.pending = {}
+        self.lock = threading.Lock()
+        self.stdin_lock = threading.Lock()
+        self.dead = False
+        # A process group, not a new session: `op` fails without its session.
+        # preexec_fn is not thread-safe, so use it only where 3.11's
+        # process_group is unavailable.
+        if sys.version_info >= (3, 11):
+            group = {"process_group": 0}
+        else:
+            group = {"preexec_fn": os.setpgrp}
+        self.proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **group
+        )
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def new_id(self):
+        return f"{INTERNAL}{next(self.ids)}"
+
+    def write_line(self, line):
+        with self.stdin_lock:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+
+    def write(self, msg):
+        self.write_line(encode(msg))
+
+    def request(self, method, params, timeout):
+        rid = self.new_id()
+        future = Future()
+        with self.lock:
+            if self.dead:
+                raise RuntimeError("the server exited")
+            self.pending[rid] = future
+        try:
+            self.write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            answer = future.result(timeout)
+        except FutureTimeout:
+            raise RuntimeError(f"no reply to {method} within {timeout}s") from None
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+        if "error" in answer:
+            raise RuntimeError(f"{method} failed: {answer['error'].get('message')}")
+        return answer.get("result", {})
+
+    def stop(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except OSError:
+                return
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _pump(self):
+        try:
+            for line in self.proc.stdout:
+                if line.isspace():
+                    continue
+                if line[:1] not in (b"{", b"["):
+                    log(f"dropping a non-JSON line of {len(line)} bytes from the server")
+                elif INTERNAL_MARK not in line or not self._resolve(line):
+                    send_line(with_newline(line))
+        except Exception as e:
+            log(f"reading from the server failed: {e}")
+        with self.lock:
+            self.dead = True
+            pending = list(self.pending.values())
+        for future in pending:
+            if not future.done():
+                future.set_exception(RuntimeError("the server exited"))
+        self.on_exit(self)
+
+    def _resolve(self, line):
+        """Take a reply to one of the proxy's own requests; False to forward it."""
+        msg = parse(line) or {}
+        rid = msg.get("id")
+        if "method" in msg or not (isinstance(rid, str) and rid.startswith(INTERNAL)):
+            return False
+        with self.lock:
+            future = self.pending.get(rid)
+        if future and not future.done():
+            future.set_result(msg)
+        return True
+
+
+class Proxy:
+    def __init__(self, name, command):
+        self.name = name
+        self.command = command
+        self.path = os.path.join(CACHE_DIR, f"{name}.json")
+        self.cache = self._load()
+        self.backend = None
+        self.live = False
+        self.client_init = None
+        self.deferred = []
+
+    def _load(self):
+        try:
+            with open(self.path) as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(cache, dict) or not all(
+            isinstance(cache.get(key), dict) for key in ("initialize", "lists")
+        ):
+            return None
+        if cache.get("command") != self.command:
+            log("command changed since the cache was written; starting eagerly")
+            return None
+        return cache
+
+    def _save(self, cache):
+        try:
+            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=f".{self.name}.")
+            with os.fdopen(fd, "w") as f:
+                json.dump(cache, f, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log(f"could not write the cache: {e}")
+
+    def _on_exit(self, backend):
+        if backend is self.backend and self.live:
+            log("server exited; exiting")
+            os._exit(1)
+
+    def _start(self, params):
+        """Start the server and send it initialize; return its result."""
+        backend = Backend(self.command, self._on_exit)
+        self.backend = backend
+        try:
+            return backend.request("initialize", params, START_TIMEOUT)
+        except Exception:
+            self.backend = None
+            backend.stop()
+            raise
+
+    def _go_live(self, init, served_from_cache):
+        backend = self.backend
+        backend.write({"jsonrpc": "2.0", "method": INITIALIZED})
+        self.live = True
+        for msg in self.deferred:
+            backend.write(dict(msg, id=backend.new_id()))
+        self.deferred.clear()
+        args = (backend, init, self.client_init["protocolVersion"], served_from_cache)
+        threading.Thread(target=self._refresh, args=args, daemon=True).start()
+
+    def _refresh(self, backend, init, client_version, served_from_cache):
+        caps = init.get("capabilities", {})
+        old = self.cache
+        lists = {}
+        for method, (cap, key, _) in LISTS.items():
+            if cap not in caps:
+                continue
+            try:
+                lists[method] = self._fetch_list(backend, method, key)
+            except Exception as e:
+                if old and method in old["lists"]:
+                    lists[method] = old["lists"][method]
+                log(f"could not refresh {method}: {e}")
+        self.cache = {
+            "command": self.command,
+            # What clients asked for, which can differ from what the server chose.
+            "client_version": client_version,
+            "initialize": init,
+            "lists": lists,
+        }
+        self._save(self.cache)
+        # Only a client that was given the cached lists needs telling.
+        if not served_from_cache:
+            return
+        changed = {
+            LISTS[m][2] for m in lists if m in old["lists"] and old["lists"][m] != lists[m]
+        }
+        for method in sorted(changed):
+            send({"jsonrpc": "2.0", "method": method})
+
+    @staticmethod
+    def _fetch_list(backend, method, key):
+        items, cursor = [], None
+        for _ in range(MAX_PAGES):
+            result = backend.request(method, {"cursor": cursor} if cursor else {}, LIST_TIMEOUT)
+            items.extend(result.get(key, []))
+            next_cursor = result.get("nextCursor")
+            if not next_cursor or next_cursor == cursor:
+                return {key: items}
+            cursor = next_cursor
+        raise RuntimeError(f"more than {MAX_PAGES} pages")
+
+    def _cached_init(self):
+        init = copy.deepcopy(self.cache["initialize"])
+        caps = init.get("capabilities", {})
+        for cap in {cap for cap, _, _ in LISTS.values()}:
+            if isinstance(caps.get(cap), dict):
+                caps[cap]["listChanged"] = True
+        return init
+
+    def handle(self, line):
+        if self.live:
+            # The proxy sent the server its own initialized.
+            if INITIALIZED.encode() in line and (parse(line) or {}).get("method") == INITIALIZED:
+                return
+            self.backend.write_line(with_newline(line))
+            return
+        msg = parse(line)
+        if msg is None:
+            return
+        method, rid = msg.get("method"), msg.get("id")
+        # Notifications and replies before the server runs have no one to go
+        # to; the handshake covers anything the server needs.
+        if method is None or rid is None:
+            return
+        try:
+            if method == "initialize":
+                self._initialize(rid, msg.get("params") or {})
+            elif method == "ping":
+                reply(rid, {})
+            elif self.client_init is None:
+                # Before initialize (e.g. server/discover), never start the
+                # server; clients fall back to initialize, as with older servers.
+                error(rid, f"Method not found: {method}", code=-32601)
+            elif method in self.cache["lists"]:
+                reply(rid, self.cache["lists"][method])
+            elif method in DEFERRABLE:
+                self.deferred.append(msg)
+                reply(rid, {})
+            else:
+                log(f"starting {self.name} for {method}")
+                version = self.cache["initialize"].get("protocolVersion")
+                init = self._start(dict(self.client_init, protocolVersion=version))
+                self._go_live(init, served_from_cache=True)
+                self.backend.write_line(with_newline(line))
+        except Exception as e:
+            log(f"could not start {self.name}: {e}")
+            error(rid, f"mcp-lazy could not start {self.name}: {e}. Retry the call to try again.")
+
+    def _initialize(self, rid, params):
+        params = dict(params, protocolVersion=params.get("protocolVersion"))
+        cache = self.cache
+        cached = cache and cache.get("client_version", cache["initialize"].get("protocolVersion"))
+        if cached and cached == params["protocolVersion"]:
+            reply(rid, self._cached_init())
+            self.client_init = params
+            return
+        # No usable cache: start now and answer with the server's own result.
+        init = self._start(params)
+        reply(rid, init)
+        self.client_init = params
+        self._go_live(init, served_from_cache=False)
+
+    def shutdown(self):
+        backend, self.backend = self.backend, None
+        if backend:
+            backend.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Start a stdio MCP server on first use.")
+    parser.add_argument("--name", required=True, help="cache name, e.g. unifi-network")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("give the server command after --")
+    proxy = Proxy(args.name, command)
+
+    def on_term(signum, frame):
+        proxy.shutdown()
+        os._exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_term)
+    for line in sys.stdin.buffer:
+        if not line.isspace():
+            proxy.handle(line)
+    proxy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
