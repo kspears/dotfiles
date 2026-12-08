@@ -114,8 +114,18 @@
 - The body explains what changed and why, including context the diff does not show — the cause
   of the bug, the constraint that forced the approach, what was deliberately left out. Skip it
   only when the subject truly says everything.
-- Write PR and MR descriptions as concise prose covering what changed, why, and anything a
-  reviewer needs: risk, migrations, config changes, follow-ups.
+- Write PR and MR descriptions for a reviewer deciding whether to approve, covering what changed,
+  why, and anything they need: risk, migrations, config changes, follow-ups. Scale the structure
+  to the change; a small fix needs only the opening sentences.
+  - Open with one or two sentences: what the change does and whether behavior should change.
+  - Follow with a few bolded headline bullets for the main changes, grouped by theme, not file.
+  - Add an `## Impact` section when the effect is measurable, as before → after numbers
+    (advisories, image size, latency, coverage).
+  - Collapse area-by-area detail into `<details><summary>Detailed changes</summary>`, including
+    the reason behind each non-obvious choice (a version pin, an override, a removed setting).
+  - End with `## Evidence it is safe`: checkable claims tied to the tested commit SHA, a linked
+    pipeline, test and coverage counts, and parity or smoke results, so reviewers can verify
+    from evidence instead of re-auditing the diff. Claim only what was actually run.
 - Describe the delivered work, not the process used to produce it. No preamble, no file-by-file
   narration of the diff.
 - Put required trailers (for example `Co-Authored-By:`) at the end of the file after a blank line.
