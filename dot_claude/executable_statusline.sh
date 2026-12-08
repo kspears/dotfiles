@@ -10,9 +10,9 @@ CWD_DISPLAY=$(echo "$CWD" | sed "s|^$HOME_ESC|~|")
 
 # Git info (skip locks to avoid contention)
 GIT_INFO=""
-if branch=$(cd "$CWD" 2>/dev/null && git symbolic-ref --short HEAD 2>/dev/null); then
+if branch=$(cd "$CWD" 2>/dev/null && git --no-optional-locks symbolic-ref --short HEAD 2>/dev/null); then
   dirty=""
-  [[ -n $(cd "$CWD" 2>/dev/null && git status --porcelain 2>/dev/null) ]] && dirty="*"
+  [[ -n $(cd "$CWD" 2>/dev/null && git --no-optional-locks status --porcelain 2>/dev/null) ]] && dirty="*"
   GIT_INFO=" ($branch$dirty)"
 fi
 
@@ -36,6 +36,14 @@ FILLED=$((PCT / 10))
 EMPTY=$((10 - FILLED))
 BAR=$(printf "%${FILLED}s" | tr ' ' '▓')$(printf "%${EMPTY}s" | tr ' ' '░')
 
-printf '[%s] %s%s%s%s | [%s] %s %s%%\n' \
+# Ayu Dark colors from ~/prompt.zsh (truecolor)
+GRAY='\033[38;2;98;106;115m'
+BLUE='\033[38;2;57;186;230m'
+GREEN='\033[38;2;145;179;98m'
+YELLOW='\033[38;2;230;180;80m'
+CYAN='\033[38;2;149;230;203m'
+RST='\033[0m'
+
+printf "${GRAY}[%s]${RST} ${BLUE}%s${RST}${GREEN}%s${RST}${YELLOW}%s${RST}${CYAN}%s${RST} ${GRAY}|${RST} ${GRAY}[%s]${RST} %s %s%%\n" \
   "$TIME" "$CWD_DISPLAY" "$GIT_INFO" "$AWS_INFO" "$K8S_INFO" \
   "$MODEL" "$BAR" "$PCT"
