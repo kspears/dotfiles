@@ -202,7 +202,7 @@ class Proxy:
         self.backend = None
         self.live = False
         self.stopping = False
-        self.client_init = {}
+        self.client_init = None
         self.eager = False
         self.eager_init_id = None
         self.eager_init_result = None
@@ -340,6 +340,14 @@ class Proxy:
                 self._initialize(line, msg)
             elif method == "ping":
                 send({"jsonrpc": "2.0", "id": rid, "result": {}})
+            elif self.client_init is None:
+                # Before initialize (e.g. server/discover), never start the
+                # server; clients fall back to initialize, as with older servers.
+                send({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                })
             elif self.cache and method in self.cache["lists"]:
                 send({"jsonrpc": "2.0", "id": rid, "result": self.cache["lists"][method]})
             elif method in DEFERRABLE:
@@ -348,6 +356,7 @@ class Proxy:
             elif self.cache is None:
                 error(rid, f"{self.name} is not initialized")
             else:
+                log(f"starting {self.name} for {method}")
                 self.start_lazy()
                 self.backend.write_raw(line)
         except Exception as e:
@@ -355,7 +364,7 @@ class Proxy:
             error(rid, f"mcp-lazy could not start {self.name}: {e}. Retry the call to try again.")
 
     def _initialize(self, line, msg):
-        self.client_init = msg.get("params", {})
+        self.client_init = msg.get("params") or {}
         wanted = self.client_init.get("protocolVersion")
         if self.cache and self.cache["initialize"].get("protocolVersion") == wanted:
             send({"jsonrpc": "2.0", "id": msg["id"], "result": self._cached_init()})
