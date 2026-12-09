@@ -6,8 +6,9 @@
 - Use `feat/short-description` or `fix/short-description` when the repository has no stricter convention.
 - Never rewrite pushed history or force-push.
 - Commit completed work on the branch automatically — do not ask for confirmation.
-- After committing, stop and wait for the user to test manually.
+- After committing, stop and wait for the user to test manually, except for planned work (below).
 - Once the user confirms the change is good, push and open a PR automatically — no extra prompting.
+  For planned work, push and open the PR without waiting for that confirmation.
 - Before opening any PR, run a simplification and code-quality pass over the changes and address
   the findings first (Claude Code: `/simplify` then `/code-review`). Never open the PR before that
   pass has run.
@@ -23,6 +24,26 @@
 - When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
   as the default.
 - When asked to check a CI pipeline, run `gh run` commands directly rather than asking first.
+
+## Planned Work
+
+When a spec in `docs/specs/` and a reviewed plan exist and the user has approved the plan,
+carry the plan out without stopping between milestones. Implement, test, and iterate until the
+checks pass; run the blind review, `/simplify`, and `/code-review`; push the branch and open the
+PR; then hand over the finished result for refinement. Post a one-line note at each milestone
+without waiting for an answer. Make reversible decisions yourself and list them in the PR
+description.
+
+Stop and ask only at a one-way door:
+
+- Changing a live system or shared state: deploys, `tofu apply`, `ansible-playbook`,
+  `wrangler deploy`, `chezmoi apply`, DNS, anything other people use.
+- Merging to the default branch, tagging a release, or publishing an image or package. Merged
+  `main` is what every deploy is made from.
+- Deleting data that has no backup, or migrating real data.
+- Secrets, credentials, security settings, money, or messages sent to anyone.
+- Departing from a decision in the spec or from the plan's scope.
+- The same problem failing three times.
 
 ## Personal Tools
 
