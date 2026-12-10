@@ -34,7 +34,28 @@
   spawn a blind subagent with no conversation context. Its prompt carries the plan file path, the
   diff of the changes, and the goal — nothing from the current conversation.
 - Ask it for bugs, design issues, and deviations from the plan, as a findings report rather than
-  edits. Apply the valid findings, then proceed to `/simplify` → `/code-review` → PR.
+  edits. Triage its findings as below, then proceed to `/simplify` → `/code-review` → PR.
+
+### Review triage and escalation
+
+- Sort every review finding (blind review, `/simplify`, `/code-review`, CI reviewers) into one of
+  three outcomes:
+  - **Fix**: mechanical and reversible. Apply it without mention.
+  - **Note**: applied, but a reviewer would want to know. One line in the PR description.
+  - **Escalate**: anything the "Ask for direction" rule under Autonomy and Decisions covers, a
+    security or privacy tradeoff accepted rather than fixed, anything that could not be verified,
+    and every finding you would reject or only partly apply.
+- Never drop a finding silently. The author does not get the last word on a finding against its
+  own work: rejecting one is an escalation.
+- Put a `## Needs your call` section right after the PR description's opening sentences: at most
+  three escalations, most important first. Each stands alone with what it is, why it matters, the options, and a
+  recommendation, checked against the code before it is written. More than three means the PR is
+  too big or the plan missed something; say that instead of padding the list. With nothing to
+  escalate, the section reads `Nothing. Safe to review at skim depth.`, so an empty section is a
+  decision, not an omission.
+- A diff that touches sign-in, permissions, secrets, cryptography, deletion of user data, or
+  untrusted input that reaches a model gets at least one item naming that area and what to look
+  at, even when every reviewer passed it.
 
 ### Memory
 
