@@ -8,7 +8,7 @@ default:
 # Full CI gate: render every profile, lint the output, test the hooks
 check: lint test
 
-# Render home, work and consulting into build/render/ (never touches $HOME)
+# Render every machine profile into build/render/ (never touches $HOME)
 render:
     ci/render.sh
 

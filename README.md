@@ -78,6 +78,6 @@ is never touched), then:
   rendered files, picked by name and shebang
 - `just test` runs the behavior tests for the Claude Code hooks in `tests/`
 
-It needs `chezmoi`, `just`, `zsh`, `shellcheck` and `python3`. A template error in
+It needs `chezmoi`, `just`, `zsh`, `shellcheck`, `python3` and `git`. A template error in
 any profile fails the gate, so it catches problems before anyone applies on that
 kind of machine.

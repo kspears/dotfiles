@@ -48,12 +48,14 @@ for profile in "${profiles[@]}"; do
   chezmoi apply "${common[@]}" --destination "$dest" --exclude scripts
 
   # Every template is rendered exactly once, here; the steps below copy from it.
+  # Dot-directories other than .chezmoi* are pruned, as chezmoi itself ignores
+  # them; that also keeps nested worktrees under .claude/ out of the scan.
   while IFS= read -r -d '' tmpl; do
     rel="${tmpl#"$src"/}"
     mkdir -p "$root/templates/$(dirname "$rel")"
     chezmoi execute-template "${common[@]}" < "$tmpl" > "$root/templates/${rel%.tmpl}"
-  done < <(find "$src" \( -path "$src/.git" -o -path "$src/build" \) -prune \
-    -o -name '*.tmpl' ! -name .chezmoi.toml.tmpl -type f -print0)
+  done < <(find "$src" -mindepth 1 \( -type d -name '.*' ! -name '.chezmoi*' -o -path "$src/build" \) \
+    -prune -o -name '*.tmpl' ! -name .chezmoi.toml.tmpl -type f -print0)
 
   for script in "$src"/.chezmoiscripts/*; do
     name="$(basename "$script")"
