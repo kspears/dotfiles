@@ -8,10 +8,11 @@ the tool call proceeds.
 """
 import os
 import re
+import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, deny, read_payload  # noqa: E402
+from _hookio import allow, bash_command, deny, read_payload  # noqa: E402
 
 PREFIX = "blocked by secret-dump filter: "
 
@@ -23,7 +24,9 @@ PATTERNS = [
         "or `systemctl status --no-pager -n 0` (omits Environment) instead.",
     ),
     (
-        re.compile(r"/proc/\d*/environ"),
+        # Gap capped at 256 chars: spans `$(pgrep app)` or `1/task/1` without
+        # rescanning the rest of the line from every /proc/ on it.
+        re.compile(r"/proc/.{0,256}?/environ\b"),
         "/proc/<pid>/environ contains the process's environment — including secret "
         "env vars. Use ps/pgrep for existence checks instead.",
     ),
@@ -34,7 +37,10 @@ PATTERNS = [
         "the encrypted ciphertext via grep without view.",
     ),
     (
-        re.compile(r"\bkubectl\s+get\s+secrets?\b.*(?<!\w)-o\s+(?:yaml|json)\b", re.I),
+        re.compile(
+            r"\bkubectl\s+get\s+secrets?\b.*(?<!\w)(?:-o|--output)[\s=]*(?:yaml|json)\b",
+            re.I,
+        ),
         "`kubectl get secret -o yaml/json` prints base64-encoded secret values. "
         "For existence checks use `kubectl get secret <name>` without -o; for a "
         "single field decode with `--template` or a narrow jsonpath.",
@@ -56,14 +62,20 @@ PATTERNS = [
 
 def main() -> None:
     # Fail open on malformed envelopes — better than spurious blocks.
-    env = read_payload()
-
-    cmd = (env.get("tool_input") or {}).get("command", "")
-    if not isinstance(cmd, str) or not cmd:
+    cmd = bash_command(read_payload())
+    if not cmd:
         allow()
 
+    # Also match the shell-unquoted text, so quoting (`-o 'json'`,
+    # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
+    texts = [cmd]
+    try:
+        texts.append(" ".join(shlex.split(cmd)))
+    except ValueError:
+        pass  # unbalanced quotes: match the raw text only
+
     for regex, reason in PATTERNS:
-        if regex.search(cmd):
+        if any(regex.search(t) for t in texts):
             deny(reason, PREFIX)
     # No match — silent passthrough.
 

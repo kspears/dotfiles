@@ -5,7 +5,7 @@ Reads a PreToolUse JSON envelope on stdin. Denies (with a short reason) commands
 that violate four rules:
 
   1. Commit on main/master       — create a branch first (opt-out per repo).
-  2. Force push                  — --force / -f / --force-with-lease.
+  2. Force push                  — --force / -f / --force-with-lease, +refspec.
   3. Destructive commands        — rm -rf, git reset --hard, git clean -fd,
                                    truncate, mkfs, dd of=/dev/*, DROP TABLE/DATABASE.
   4. Staging/committing secrets  — .env, *.pem, id_rsa, vault files, etc.
@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, read_payload  # noqa: E402
+from _hookio import allow, bash_command, read_payload  # noqa: E402
 from _hookio import deny as _deny  # noqa: E402
 
 GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
@@ -86,7 +86,8 @@ def is_git(token: str) -> bool:
 
 
 def parse_git(tokens):
-    """Return (subcommand, repo_from_dash_C) for a git invocation, else (None, None).
+    """Return (subcommand, repo_from_dash_C, args_after_subcommand) for a git
+    invocation, else (None, None, []).
 
     Skips global options — including those that take a separate argument — so the
     first real subcommand is identified correctly.
@@ -109,9 +110,9 @@ def parse_git(tokens):
             if t.startswith("-"):  # standalone global flag (e.g. --no-pager) or --opt=val
                 j += 1
                 continue
-            return t, repo_c  # first bare token = subcommand
-        return None, repo_c
-    return None, None
+            return t, repo_c, tokens[j + 1:]  # first bare token = subcommand
+        return None, repo_c, []
+    return None, None, []
 
 
 def resolve_repo(repo_c, envelope) -> str:
@@ -236,7 +237,7 @@ def check_staged_secrets(repo: str, amend_all: bool):
         )
 
 
-def check_force_push(flags):
+def check_force_push(flags, push_args):
     for f in flags:
         if f in ("--force", "--force-with-lease") or f.startswith("--force-with-lease="):
             deny(
@@ -247,6 +248,13 @@ def check_force_push(flags):
             deny(
                 "force-push (-f) is disabled without explicit approval. If intentional, "
                 "run it yourself in a terminal."
+            )
+    # A leading '+' on a refspec (git push origin +main) force-updates that ref.
+    for arg in push_args:
+        if arg.startswith("+"):
+            deny(
+                f"force-push via the '+' refspec {arg!r} is disabled without explicit "
+                "approval. If intentional, run it yourself in a terminal."
             )
 
 
@@ -305,7 +313,7 @@ def check_destructive(tokens):
             deny("`truncate` is disabled without approval (can zero out files).")
 
     # git reset --hard / git clean -fd
-    sub, _ = parse_git(toks)
+    sub, _, _ = parse_git(toks)
     if sub == "reset" and "--hard" in toks:
         deny("`git reset --hard` discards changes irreversibly — disabled without approval.")
     if sub == "clean":
@@ -332,9 +340,8 @@ def check_sql_drop(segment: str, tokens):
 
 def main() -> None:
     envelope = read_payload()  # fail open on a malformed envelope
-
-    cmd = (envelope.get("tool_input") or {}).get("command", "")
-    if not isinstance(cmd, str) or not cmd:
+    cmd = bash_command(envelope)
+    if not cmd:
         allow()
 
     for segment in split_segments(cmd):
@@ -347,14 +354,14 @@ def main() -> None:
         check_destructive(tokens)
         check_sql_drop(segment, tokens)
 
-        sub, repo_c = parse_git(tokens)
+        sub, repo_c, sub_args = parse_git(tokens)
         if sub is None:
             continue
         repo = resolve_repo(repo_c, envelope)
 
         if sub == "push":
             flags = [t for t in tokens if t.startswith("-")]
-            check_force_push(flags)
+            check_force_push(flags, sub_args)
         elif sub == "commit":
             check_commit_on_main(repo)
             amend_all = any(

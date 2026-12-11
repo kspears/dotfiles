@@ -18,11 +18,17 @@ harness treats a non-2 exit as a non-blocking error — loud on stderr, tool sti
 proceeds. That is deliberate: a broken install should be noisy but not blocking.
 """
 import json
+import re
 import sys
 
 # read_payload() on_error modes.
 ALLOW = "allow"  # unparseable envelope -> exit 0 now, tool proceeds
 EMPTY = "empty"  # unparseable envelope -> return {}, caller decides
+
+# A backslash before a newline continues the line only when it is not itself
+# escaped: an even run of backslashes is literal and the newline still ends
+# the command.
+_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
 
 
 def allow() -> None:
@@ -44,6 +50,21 @@ def deny(reason: str, prefix: str = None) -> None:
         }
     }))
     sys.exit(0)
+
+
+def bash_command(payload: dict) -> str:
+    """The Bash tool's command with backslash-continued lines joined, or "".
+
+    "" covers a missing or non-object tool_input and a missing or non-string
+    command, so a filter hook can simply allow on an empty result. Joining
+    continuations keeps a flag on the next line (`git push \\<newline> --force`)
+    in the same segment as its command.
+    """
+    tool_input = payload.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(cmd, str):
+        return ""
+    return _CONTINUATION.sub(r"\1 ", cmd)
 
 
 def read_payload(on_error: str = ALLOW) -> dict:
