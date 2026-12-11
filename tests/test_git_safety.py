@@ -155,13 +155,16 @@ class ForcePushTest(GitSafetyTestCase):
             "git push origin +HEAD:main",
             "git push origin feat/x +refs/heads/main:refs/heads/main",
             "git -C /tmp push origin '+main'",
+            "git push origin \\\n  +main",
+            "git push \\\n  --force origin main",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
 
     def test_normal_push_is_allowed(self):
         for command in ("git push", "git push origin main", "git push -u origin feat/x",
-                        "git push --tags", "git push origin HEAD:refs/heads/feat/x"):
+                        "git push --tags", "git push origin HEAD:refs/heads/feat/x",
+                        "git push origin main:+main"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 

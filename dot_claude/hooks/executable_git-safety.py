@@ -347,6 +347,9 @@ def main() -> None:
     cmd = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
     if not isinstance(cmd, str) or not cmd:
         allow()
+    # Join backslash-continued lines: split_segments would otherwise cut the command
+    # at the newline and leave a segment that shlex cannot parse.
+    cmd = cmd.replace("\\\n", " ")
 
     for segment in split_segments(cmd):
         if not segment.strip():
