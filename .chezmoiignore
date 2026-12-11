@@ -1,6 +1,13 @@
 .aws
 skills
 
+# Repository tooling: the CI gate and its render output, never installed.
+build
+ci
+tests
+justfile
+**/__pycache__
+
 {{ if ne .machine "work" }}
 .zsh/bin/aws-sso-switch
 {{ end }}

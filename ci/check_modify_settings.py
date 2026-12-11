@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Exercise the rendered settings.json modify_ script the way chezmoi runs it.
+
+chezmoi pipes the current ~/.claude/settings.json to the script on stdin (empty
+when the file does not exist yet) and writes stdout back. This checks that an
+empty, a garbage, and a populated input all produce a JSON object, that runtime
+keys survive the merge, and that every command the settings point at exists in
+the rendered destination next to the script.
+
+Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination>
+"""
+import json
+import os
+import subprocess
+import sys
+
+SAMPLE = {
+    "model": "opus",
+    "enabledPlugins": {"example@market": True},
+    "hooks": {"PreToolUse": [{"matcher": "Stale", "hooks": []}]},
+}
+
+
+def run(script: str, stdin: str) -> dict:
+    res = subprocess.run(
+        [sys.executable, script], input=stdin, capture_output=True, text=True, check=False
+    )
+    if res.returncode != 0:
+        sys.exit(f"{script} exited {res.returncode} on input {stdin!r}:\n{res.stderr}")
+    try:
+        out = json.loads(res.stdout)
+    except ValueError as exc:
+        sys.exit(f"{script} printed invalid JSON on input {stdin!r}: {exc}")
+    if not isinstance(out, dict):
+        sys.exit(f"{script} printed a JSON {type(out).__name__}, expected an object")
+    return out
+
+
+def commands(settings: dict):
+    yield settings["statusLine"]["command"]
+    for groups in settings["hooks"].values():
+        for group in groups:
+            for hook in group["hooks"]:
+                yield hook["command"]
+
+
+def main() -> None:
+    script, dest = sys.argv[1], sys.argv[2]
+
+    for stdin in ("", "not json", "[]"):
+        out = run(script, stdin)
+        for key in ("permissions", "hooks", "statusLine"):
+            if key not in out:
+                sys.exit(f"managed key {key!r} missing for input {stdin!r}")
+
+    merged = run(script, json.dumps(SAMPLE))
+    for key in ("model", "enabledPlugins"):
+        if merged.get(key) != SAMPLE[key]:
+            sys.exit(f"unmanaged key {key!r} was not preserved: {merged.get(key)!r}")
+    if merged["hooks"] == SAMPLE["hooks"]:
+        sys.exit("managed key 'hooks' was not enforced over the existing value")
+
+    for cmd in commands(merged):
+        exe = cmd.split()[0]
+        path = os.path.join(dest, exe[2:]) if exe.startswith("~/") else exe
+        if not os.path.isfile(path):
+            sys.exit(f"settings.json runs {exe}, which the profile does not install")
+    print(f"ok: {script}")
+
+
+if __name__ == "__main__":
+    main()
