@@ -17,13 +17,15 @@ import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, bash_command, command_argvs, deny, read_payload  # noqa: E402
+from _hookio import (  # noqa: E402
+    allow, bash_command, command_argvs, command_name, deny, read_payload,
+)
 
 PREFIX = "blocked by secret-dump filter: "
 
 
 def is_command(word: str, name: str) -> bool:
-    return word.lstrip("\\").rsplit("/", 1)[-1] == name
+    return command_name(word) == name
 
 
 def head_then_tail(head, tail, stop):
@@ -146,7 +148,7 @@ def ps_args_show_env(args) -> bool:
 def ps_shows_environment(argvs) -> bool:
     return any(
         is_command(w, "ps")
-        and (i == 0 or argv[i - 1].rsplit("/", 1)[-1] not in PS_OWNERS)
+        and (i == 0 or command_name(argv[i - 1]) not in PS_OWNERS)
         and ps_args_show_env(argv[i + 1:])
         for argv in argvs
         for i, w in enumerate(argv)
@@ -157,14 +159,16 @@ def ps_shows_environment(argvs) -> bool:
 # Independent linear tests instead of one `/proc/.*environ` regex, which backtracks
 # from every /proc/ on a long line. Denied when a path ends in /environ, or when the
 # command mentions /proc (literally or by a glob such as /pr[o]c) and names environ
-# outright (`cd /proc/self && cat environ`, `f=environ`) or through a glob or brace
-# pattern that expands to it (`env*`, `e?viron`, `[^x]nviron`, `env{iron,}`).
+# outright (`cd /proc/self && cat environ`, `f=environ`), through a glob or brace
+# pattern that expands to it (`env*`, `e?viron`, `[^x]nviron`, `env{iron,}`), or
+# through a variable in a /proc path's last part (`/proc/1/${e}iron`).
 PROC = re.compile(r"/proc(?![\w.-])")
 PATH_ENVIRON = re.compile(r"/environ\b")
 ENVIRON_WORD = re.compile(r"(?<![\w.])environ\b")  # not os.environ
 GLOB = re.compile(r"[*?\[{]")
 WORD_SEP = re.compile(r"[\s;&|()<>'\"`]+")
-ALT_WORD_SEP = re.compile(r"[\s;&<>'\"`]+")  # keeps zsh (a|b) groups whole
+ALT_WORD_SEP = re.compile(r"[\s;&<>'\"`]+")  # keeps zsh/ksh (a|b) groups whole
+EXTGLOB = re.compile(r"[@+!]\(")  # ksh/bash extglob @( +( !( : treated as a plain group
 # What a glob matches beyond its literal characters: a bracket class (no nested
 # '[', so each scan stops at the next one), a stray '[', '*' and '?'.
 GLOB_SYNTAX = re.compile(r"\[[!^]?\]?[^\]\[]*\]|[*?\[]")
@@ -190,14 +194,17 @@ def expansions(word: str, target: str):
     only ones that can match it), as fnmatch patterns. None when the word is too
     large to judge within the caps.
 
-    Also handles {a..z} sequences, [[:alpha:]] classes, [^...] negation and zsh's
-    (a|b) alternation, which fnmatch doesn't know.
+    Over-approximates what the shell can do: matching ignores case (nocaseglob),
+    and {a..z} sequences, [[:alpha:]] classes, [^...] negation, zsh (a|b) groups
+    and extglob +(a) are rewritten into forms fnmatch knows; a group may also
+    match nothing, and !(a) matches anything.
     """
     if len(word) > MAX_GLOB_LEN and ("{" in word or "(" in word):
         return None
-    p = SEQUENCE.sub(_sequence, word)
+    p = SEQUENCE.sub(_sequence, word.lower())
     p = POSIX_CLASS.sub(lambda m: POSIX_RANGES.get(m.group(1), "a-z"), p)
-    p = p.replace("(", "{").replace("|", ",").replace(")", "}")
+    p = p.replace("!(", "*(")
+    p = EXTGLOB.sub("(", p).replace("(", "{").replace("|", ",").replace(")", ",}")
     found, todo, produced = [], [p], 0
     while todo:
         p = todo.pop()
@@ -222,12 +229,12 @@ def glob_matches(words, target: str, oversize: bool) -> bool:
     patterns = set()
     for word in words:
         found = expansions(word, target)
-        if found is None:
+        if found is None:  # too large to expand
             if oversize:
                 return True
             continue
         patterns.update(found)
-        if len(patterns) > MAX_PATTERNS:
+        if len(patterns) > MAX_PATTERNS:  # too many to fnmatch
             if oversize:
                 return True
             break
@@ -237,13 +244,23 @@ def glob_matches(words, target: str, oversize: bool) -> bool:
 def reads_proc_environ(text: str) -> bool:
     if PATH_ENVIRON.search(text):
         return True
-    words = [w for w in WORD_SEP.split(text) if GLOB.search(w)]
-    words += [w for w in ALT_WORD_SEP.split(text) if "(" in w and "|" in w]
-    parts = (part for w in words for part in w.split("/") if GLOB.search(part))
+    # Splitting is the costly part on a long command: skip it when no word can
+    # hold a glob, a group or a variable.
+    words = WORD_SEP.split(text) if GLOB.search(text) or "$" in text else []
+    globs = [w for w in words if GLOB.search(w)]
+    if "(" in text:
+        globs += [w for w in ALT_WORD_SEP.split(text) if "(" in w and ")" in w]
+    parts = (part for w in globs for part in w.split("/") if GLOB.search(part))
     if not PROC.search(text) and not glob_matches(parts, "proc", oversize=False):
         return False
-    return bool(ENVIRON_WORD.search(text)) or glob_matches(
-        (w.rsplit("/", 1)[-1] for w in words), "environ", oversize=True
+    return (
+        bool(ENVIRON_WORD.search(text))
+        or any(
+            "$" in last and last != "$"  # a bare "$" is the start of $(...)
+            for w in words if "$" in w and PROC.search(w)
+            for last in [w.rsplit("/", 1)[-1]]
+        )
+        or glob_matches((w.rsplit("/", 1)[-1] for w in globs), "environ", oversize=True)
     )
 
 
@@ -329,6 +346,12 @@ def main() -> None:
         if any(matches(t) for t in texts):
             deny(reason, PREFIX)
 
+    # The argv rules only fire on a kubectl or ps word. Splitting drops only quotes
+    # and backslashes from inside a word, so a command without those names once
+    # quotes and backslashes are removed has nothing for them: skip the split.
+    bare = cmd.translate({ord('"'): None, ord("'"): None, ord("\\"): None})
+    if "kubectl" not in bare and not re.search(r"\bps\b", bare):
+        return
     argvs = list(command_argvs(cmd))
     for matches, reason in ARGV_RULES:
         if matches(argvs):

@@ -319,6 +319,10 @@ class DestructiveCommandTest(GitSafetyTestCase):
             ("git clean -f -x", "git clean"),
             ("psql -c 'DROP TABLE users'", "DROP TABLE"),
             ("mysql -e 'drop database prod'", "DROP TABLE"),
+            ("bash -c 'rm -rf build'", "rm -rf"),
+            ("sh -c 'cd /tmp && git reset --hard'", "git reset --hard"),
+            ("git -c alias.r='reset --hard' r HEAD~1", "git reset --hard"),
+            ("git -c alias.wipe='!rm -rf build' wipe", "rm -rf"),
         ]
         for command, mentions in cases:
             with self.subTest(command=command):
@@ -336,6 +340,9 @@ class DestructiveCommandTest(GitSafetyTestCase):
             "grep -n 'DROP TABLE' schema.sql",
             "dd if=disk.img of=backup.img",
             "ls -la",
+            "echo 'never run rm -rf here'",
+            "bash -c 'git status'",
+            "grep -rn git src/",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
