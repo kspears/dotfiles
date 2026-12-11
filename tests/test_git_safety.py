@@ -151,12 +151,17 @@ class ForcePushTest(GitSafetyTestCase):
             "git push --force-with-lease=main:abc123",
             "git -c core.x=y push --force",
             "git fetch && git push -f",
+            "git push origin +main",
+            "git push origin +HEAD:main",
+            "git push origin feat/x +refs/heads/main:refs/heads/main",
+            "git -C /tmp push origin '+main'",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
 
     def test_normal_push_is_allowed(self):
-        for command in ("git push", "git push -u origin feat/x", "git push --tags"):
+        for command in ("git push", "git push origin main", "git push -u origin feat/x",
+                        "git push --tags", "git push origin HEAD:refs/heads/feat/x"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
@@ -204,7 +209,9 @@ class DestructiveCommandTest(GitSafetyTestCase):
 class FailOpenTest(GitSafetyTestCase):
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", "null", {"tool_input": {}},
-                        {"tool_input": {"command": 42}}):
+                        {"tool_input": {"command": 42}},
+                        {"tool_input": "git push --force"},
+                        {"tool_input": ["rm -rf /"]}):
             with self.subTest(payload=payload):
                 res = run_hook(HOOK, payload, env=GIT_ENV)
                 self.assertTrue(res.allowed, res.stdout + res.stderr)

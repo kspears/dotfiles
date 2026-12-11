@@ -5,7 +5,7 @@ Reads a PreToolUse JSON envelope on stdin. Denies (with a short reason) commands
 that violate four rules:
 
   1. Commit on main/master       — create a branch first (opt-out per repo).
-  2. Force push                  — --force / -f / --force-with-lease.
+  2. Force push                  — --force / -f / --force-with-lease, +refspec.
   3. Destructive commands        — rm -rf, git reset --hard, git clean -fd,
                                    truncate, mkfs, dd of=/dev/*, DROP TABLE/DATABASE.
   4. Staging/committing secrets  — .env, *.pem, id_rsa, vault files, etc.
@@ -250,6 +250,16 @@ def check_force_push(flags):
             )
 
 
+def check_force_refspec(push_args):
+    """A leading '+' on a refspec (git push origin +main) force-updates that ref."""
+    for arg in push_args:
+        if arg.startswith("+"):
+            deny(
+                f"force-push via the '+' refspec {arg!r} is disabled without explicit "
+                "approval. If intentional, run it yourself in a terminal."
+            )
+
+
 def check_add_secrets(tokens, repo=None):
     """Best-effort: deny `git add <literal-secret-path>` (globs/`.` won't be caught)."""
     args = [t for t in tokens if not t.startswith("-")]
@@ -333,7 +343,8 @@ def check_sql_drop(segment: str, tokens):
 def main() -> None:
     envelope = read_payload()  # fail open on a malformed envelope
 
-    cmd = (envelope.get("tool_input") or {}).get("command", "")
+    tool_input = envelope.get("tool_input")
+    cmd = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
     if not isinstance(cmd, str) or not cmd:
         allow()
 
@@ -355,6 +366,7 @@ def main() -> None:
         if sub == "push":
             flags = [t for t in tokens if t.startswith("-")]
             check_force_push(flags)
+            check_force_refspec(tokens[tokens.index("push") + 1:])
         elif sub == "commit":
             check_commit_on_main(repo)
             amend_all = any(
