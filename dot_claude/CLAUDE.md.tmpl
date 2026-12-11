@@ -19,6 +19,7 @@
   its acceptance criteria as the plan's definition of done.
 - Log every plan created or completed in the project's `MEMORY.md` under a **Saved Plans** table
   with the filename, feature name, and status (`Ready to implement` / `In progress` / `Done`).
+  Memory consolidation may drop `Done` rows; the plan files stay in `~/.claude/plans/`.
 - Before calling `ExitPlanMode`, have a no-context Plan subagent review the plan standalone: give
   it enough background to review without the conversation, point it at the plan file and any
   reference files, and ask for a findings report rather than edits. Apply what is valid before
@@ -66,3 +67,8 @@
 
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the
   agent-native store named in the shared rules.
+{{ if ne .machine "work" -}}
+- When the `rules-hygiene.sh` SessionStart hook prints a memory hygiene check, follow it without
+  asking. It snapshots the memory directory first, so merging, rewriting, and deleting files inside
+  that directory (and nowhere else) needs no confirmation.
+{{ end -}}
