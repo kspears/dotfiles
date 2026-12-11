@@ -3,7 +3,11 @@
 [[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv zsh)"
 
 # Sets DOTFILES_PROFILE (home, work or consulting) for the checks below.
-[[ -r ~/.zsh/profile.zsh ]] && source ~/.zsh/profile.zsh
+# Cleared first so an inherited value cannot stand in for a missing file.
+unset DOTFILES_PROFILE
+[[ -r ~/.zsh/machine.zsh ]] && source ~/.zsh/machine.zsh
+[[ $DOTFILES_PROFILE == (home|work|consulting) ]] ||
+  print -u2 "zshrc: DOTFILES_PROFILE is '$DOTFILES_PROFILE', expected home, work or consulting. Run 'chezmoi apply' to create ~/.zsh/machine.zsh; machine-specific setup is skipped until then."
 
 fpath=($HOME/zsh_plugins $fpath)
 if [[ $DOTFILES_PROFILE == work ]]; then
