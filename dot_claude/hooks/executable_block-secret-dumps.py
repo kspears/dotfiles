@@ -24,8 +24,8 @@ PATTERNS = [
         "or `systemctl status --no-pager -n 0` (omits Environment) instead.",
     ),
     (
-        # Bounded gap: spans `$(pgrep app)` or `1/task/1` without rescanning the
-        # rest of the line from every /proc/ on it.
+        # Gap capped at 256 chars: spans `$(pgrep app)` or `1/task/1` without
+        # rescanning the rest of the line from every /proc/ on it.
         re.compile(r"/proc/.{0,256}?/environ\b"),
         "/proc/<pid>/environ contains the process's environment — including secret "
         "env vars. Use ps/pgrep for existence checks instead.",

@@ -157,6 +157,8 @@ class ForcePushTest(GitSafetyTestCase):
             "git -C /tmp push origin '+main'",
             "git push origin \\\n  +main",
             "git push \\\n  --force origin main",
+            "git push origin \\\r\n  +main",
+            "git log a\\\\\ngit push --force",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
