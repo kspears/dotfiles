@@ -7,7 +7,7 @@
 unset DOTFILES_PROFILE
 [[ -r ~/.zsh/machine.zsh ]] && source ~/.zsh/machine.zsh
 [[ $DOTFILES_PROFILE == (home|work|consulting) ]] ||
-  print -u2 "zshrc: DOTFILES_PROFILE='$DOTFILES_PROFILE' is missing or invalid; run 'chezmoi apply'. Machine-specific setup skipped."
+  print -u2 "zshrc: DOTFILES_PROFILE='$DOTFILES_PROFILE' is missing or invalid; run 'chezmoi apply', or 'chezmoi init' to re-pick the machine type. Machine-specific setup skipped."
 
 fpath=($HOME/zsh_plugins $fpath)
 [[ $DOTFILES_PROFILE == work ]] && fpath=($HOME/.docker/completions $fpath)
