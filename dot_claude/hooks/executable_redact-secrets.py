@@ -107,7 +107,7 @@ def main() -> None:
     if resp is None:
         allow()
 
-    _, changed = walk_redact(resp)
+    resp, changed = walk_redact(resp)
     if not changed:
         allow()
 
