@@ -60,6 +60,14 @@ class RulesHygieneMemoryTest(unittest.TestCase):
     def test_no_memory_dir_is_silent(self):
         self.assertEqual(self.run_hook(self.project()).stdout, "")
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_unreadable_memory_is_silent(self):
+        proj = self.project()
+        mem = self.memory(proj, lines=121)
+        os.chmod(os.path.join(mem, "MEMORY.md"), 0)
+        res = self.run_hook(proj)
+        self.assertEqual((res.stdout, res.stderr), ("", ""))
+
     def test_over_line_threshold_snapshots_and_notifies(self):
         proj = self.project()  # dotted name: the slug must turn "." into "-"
         self.memory(proj, lines=121)
