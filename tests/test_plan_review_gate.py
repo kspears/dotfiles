@@ -101,7 +101,8 @@ class PlanReviewGateTest(unittest.TestCase):
 
     def test_malformed_envelopes_are_allowed(self):
         self.plan("unreviewed.md", reviewed=False)
-        for payload in ("", "not json", "[]", {"tool_input": "oops"}):
+        for payload in ("", "not json", "[]", {"tool_input": "oops"},
+                        {"tool_input": "oops", "transcript_path": 42}):
             with self.subTest(payload=payload):
                 self.assertTrue(self.gate(payload).allowed)
 

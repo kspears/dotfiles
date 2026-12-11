@@ -79,7 +79,8 @@ def main() -> None:
                 file=sys.stderr,
             )
             transcript = payload.get("transcript_path")
-            plan = plan_from_transcript(os.path.expanduser(transcript)) if transcript else None
+            plan = (plan_from_transcript(os.path.expanduser(transcript))
+                    if isinstance(transcript, str) and transcript else None)
 
         if not plan or not os.path.exists(plan):
             allow()  # nothing trustworthy to gate — never guess
