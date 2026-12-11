@@ -80,6 +80,15 @@ class PlanReviewGateTest(unittest.TestCase):
         res = self.gate({"tool_input": {}, "transcript_path": transcript})
         self.assertTrue(res.allowed)
 
+    def test_transcript_fallback_runs_for_non_object_tool_input(self):
+        self.plan("new-plan.md", reviewed=False)
+        transcript = self.transcript("see .claude/plans/new-plan.md")
+        for tool_input in ("oops", ["x"], None, {"planFilePath": 42}, {"planFilePath": ""}):
+            with self.subTest(tool_input=tool_input):
+                res = self.gate({"tool_input": tool_input, "transcript_path": transcript})
+                self.assertTrue(res.denied, res.stdout + res.stderr)
+                self.assertIn("new-plan.md", res.reason)
+
     def test_never_guesses_without_a_signal(self):
         self.plan("unreviewed.md", reviewed=False)
         for payload in (

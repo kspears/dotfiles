@@ -67,9 +67,12 @@ def main() -> None:
     # that is this function's decision to make, not a side effect of json parsing.
     payload = read_payload(EMPTY)
     try:
-        plan = (payload.get("tool_input") or {}).get("planFilePath")
+        # A non-object tool_input or a non-string path is "no path stated": it must
+        # reach the transcript fallback, not short-circuit to an allow.
+        tool_input = payload.get("tool_input")
+        plan = tool_input.get("planFilePath") if isinstance(tool_input, dict) else None
 
-        if not plan:
+        if not isinstance(plan, str) or not plan:
             print(
                 "plan-review-gate: no tool_input.planFilePath in payload; "
                 "falling back to transcript scan",
