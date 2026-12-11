@@ -80,6 +80,15 @@ class PlanReviewGateTest(unittest.TestCase):
         res = self.gate({"tool_input": {}, "transcript_path": transcript})
         self.assertTrue(res.allowed)
 
+    def test_transcript_fallback_runs_for_non_object_tool_input(self):
+        self.plan("new-plan.md", reviewed=False)
+        transcript = self.transcript("see .claude/plans/new-plan.md")
+        for tool_input in ("oops", ["x"], None, {"planFilePath": 42}, {"planFilePath": ""}):
+            with self.subTest(tool_input=tool_input):
+                res = self.gate({"tool_input": tool_input, "transcript_path": transcript})
+                self.assertTrue(res.denied, res.stdout + res.stderr)
+                self.assertIn("new-plan.md", res.reason)
+
     def test_never_guesses_without_a_signal(self):
         self.plan("unreviewed.md", reviewed=False)
         for payload in (
@@ -92,7 +101,8 @@ class PlanReviewGateTest(unittest.TestCase):
 
     def test_malformed_envelopes_are_allowed(self):
         self.plan("unreviewed.md", reviewed=False)
-        for payload in ("", "not json", "[]", {"tool_input": "oops"}):
+        for payload in ("", "not json", "[]", {"tool_input": "oops"},
+                        {"tool_input": "oops", "transcript_path": 42}):
             with self.subTest(payload=payload):
                 self.assertTrue(self.gate(payload).allowed)
 
