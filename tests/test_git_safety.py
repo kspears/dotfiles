@@ -163,10 +163,93 @@ class ForcePushTest(GitSafetyTestCase):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
 
+    def test_abbreviated_force_and_mirror_options_are_denied(self):
+        # git accepts any unambiguous prefix of a long option; each of these was
+        # checked against git 2.54 (`--for`/`--forc` are ambiguous today, but would
+        # force if --force-if-includes were ever renamed).
+        for command in (
+            "git push --force-w origin main",
+            "git push --force-wi origin main",
+            "git push --force-with origin main",
+            "git push --force-with-l origin main",
+            "git push --force-with=main:abc123 origin main",
+            "git push --force-if-includes --force-with-lease origin main",
+            "git push --force-i origin main",
+            "git push --forc origin main",
+            "git push --for origin main",
+            "git push --mirror",
+            "git push --mirror origin",
+            "git push --mirr",
+            "git push --mi origin",
+            "git push origin --mirror",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+
+    def test_forcing_config_routes_are_denied(self):
+        for command in (
+            # One-off config on the push itself.
+            "git -c remote.origin.push=+refs/heads/main:refs/heads/main push origin",
+            "git -c remote.origin.push=+refs/heads/main:refs/heads/main push",
+            "git -c Remote.origin.PUSH=+main push",
+            "git -c remote.my.dotted.push=+main push",
+            "git -c remote.origin.mirror push",
+            "git -c remote.origin.mirror=true push origin",
+            "git --config-env=remote.origin.push=REFSPEC push",
+            "git --config-env remote.origin.push=REFSPEC push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push "
+            "GIT_CONFIG_VALUE_0=+main git push",
+            "export GIT_CONFIG_PARAMETERS=\"'remote.origin.push'='+main'\" && git push",
+            "git -c alias.yolo='push --force' yolo origin main",
+            # A global option with a separate argument hid the subcommand.
+            "git --attr-source HEAD push --force",
+            "git --config-env core.x=HOME push --force",
+            # Stored config that a later plain `git push` would use.
+            "git config remote.origin.push '+refs/heads/*:refs/heads/*'",
+            "git config --add remote.origin.push +refs/heads/main:refs/heads/main",
+            "git config --global remote.origin.push +main",
+            "git config set --append remote.origin.push +main",
+            "git config --file .git/config remote.origin.push +main",
+            "git config remote.origin.mirror true",
+            "git config --bool remote.origin.mirror yes",
+            "git remote add --mirror=push backup ../backup.git",
+            "git remote add --mirror backup ../backup.git",
+            "git remote add --mir=push backup ../backup.git",
+            "git config alias.pf 'push --force-with-lease'",
+            "git config alias.pf '!git push -f origin HEAD'",
+            "git config --global alias.pm 'push --mirror'",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+
     def test_normal_push_is_allowed(self):
         for command in ("git push", "git push origin main", "git push -u origin feat/x",
                         "git push --tags", "git push origin HEAD:refs/heads/feat/x",
-                        "git push origin main:+main"):
+                        "git push origin main:+main", "git push --follow-tags",
+                        "git push --no-verify origin main",
+                        "timeout --foreground 60 git push origin main",
+                        "git -c core.sshCommand='ssh -v' push origin main",
+                        "git -c remote.origin.push=refs/heads/main:refs/heads/main push"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_non_forcing_config_is_allowed(self):
+        for command in (
+            "git config remote.origin.url git@github.com:x/y.git",
+            "git config remote.origin.push refs/heads/main:refs/heads/main",
+            "git config remote.origin.push",
+            "git config --get remote.origin.push",
+            "git config --get-all remote.origin.push '^\\+'",
+            "git config --unset remote.origin.push",
+            "git config --unset-all remote.origin.push '\\+.*'",
+            "git config remote.origin.mirror",
+            "git config remote.origin.mirror false",
+            "git config alias.co checkout",
+            "git config alias.pub 'push -u origin HEAD'",
+            "git remote add origin git@github.com:x/y.git",
+            "git remote add --mirror=fetch backup ../backup.git",
+            "git remote -v",
+        ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 

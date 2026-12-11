@@ -5,7 +5,10 @@ Reads a PreToolUse JSON envelope on stdin. Denies (with a short reason) commands
 that violate four rules:
 
   1. Commit on main/master       — create a branch first (opt-out per repo).
-  2. Force push                  — --force / -f / --force-with-lease, +refspec.
+  2. Force push                  — --force / -f / --force-with-lease and their
+                                   abbreviations, --mirror, +refspec, and config
+                                   that makes a later push force (a '+' push
+                                   refspec, mirror mode, a forcing alias).
   3. Destructive commands        — rm -rf, git reset --hard, git clean -fd,
                                    truncate, mkfs, dd of=/dev/*, DROP TABLE/DATABASE.
   4. Staging/committing secrets  — .env, *.pem, id_rsa, vault files, etc.
@@ -31,7 +34,7 @@ GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
 # both so the real subcommand isn't misread (e.g. `git -C /path commit`).
 GIT_GLOBAL_ARG_OPTS = {
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
-    "--super-prefix",
+    "--super-prefix", "--config-env", "--attr-source",
 }
 
 SECRET_GLOBS = [
@@ -61,6 +64,15 @@ MSG_FLAGS_WITH_ARG = {"-m", "--message", "-F", "--file"}
 # these, so we scope the check to them (avoids blocking `grep "DROP TABLE"`).
 SQL_CLIENTS = {"psql", "mysql", "mariadb", "sqlite3", "sqlite", "cockroach", "usql"}
 
+# Config keys that can make a later plain `git push` force-update refs: a '+'
+# push refspec, mirror mode, or an alias that expands to a forcing push. Section
+# and key names are case-insensitive; the remote name may contain dots.
+PUSH_KEY = re.compile(r"remote\..+\.push", re.I | re.S)
+MIRROR_KEY = re.compile(r"remote\..+\.mirror", re.I | re.S)
+ALIAS_KEY = re.compile(r"alias\..+", re.I | re.S)
+FALSE = {"false", "no", "off", "0", ""}  # git's false spellings for a boolean
+ENV_CONFIG_KEY = re.compile(r"GIT_CONFIG_KEY_\d+=(.*)", re.S)
+
 
 def deny(reason: str) -> None:
     """Emit the PreToolUse deny envelope and exit — every rule below calls this."""
@@ -86,8 +98,8 @@ def is_git(token: str) -> bool:
 
 
 def parse_git(tokens):
-    """Return (subcommand, repo_from_dash_C, args_after_subcommand) for a git
-    invocation, else (None, None, []).
+    """Return (subcommand, repo_from_dash_C, args_after_subcommand, global_options)
+    for a git invocation, else (None, None, [], []).
 
     Skips global options — including those that take a separate argument — so the
     first real subcommand is identified correctly.
@@ -110,9 +122,9 @@ def parse_git(tokens):
             if t.startswith("-"):  # standalone global flag (e.g. --no-pager) or --opt=val
                 j += 1
                 continue
-            return t, repo_c, tokens[j + 1:]  # first bare token = subcommand
-        return None, repo_c, []
-    return None, None, []
+            return t, repo_c, tokens[j + 1:], tokens[i + 1:j]  # first bare token = subcommand
+        return None, repo_c, [], tokens[i + 1:]
+    return None, None, [], []
 
 
 def resolve_repo(repo_c, envelope) -> str:
@@ -249,6 +261,22 @@ def check_force_push(flags, push_args):
                 "force-push (-f) is disabled without explicit approval. If intentional, "
                 "run it yourself in a terminal."
             )
+    # git accepts any unambiguous prefix of a long option: --force-w is
+    # --force-with-lease and --mi is --mirror.
+    for arg in push_args:
+        name = arg[2:].partition("=")[0] if arg.startswith("--") else ""
+        if name.startswith("for"):
+            deny(
+                f"force-push via {arg!r} (an abbreviation of --force or "
+                "--force-with-lease) is disabled without explicit approval. If "
+                "intentional, run it yourself in a terminal."
+            )
+        if name and "mirror".startswith(name):
+            deny(
+                f"{arg!r} is a mirror push: it force-pushes every ref and deletes remote "
+                "refs missing locally. Disabled without explicit approval; if "
+                "intentional, run it yourself in a terminal."
+            )
     # A leading '+' on a refspec (git push origin +main) force-updates that ref.
     for arg in push_args:
         if arg.startswith("+"):
@@ -256,6 +284,110 @@ def check_force_push(flags, push_args):
                 f"force-push via the '+' refspec {arg!r} is disabled without explicit "
                 "approval. If intentional, run it yourself in a terminal."
             )
+
+
+def check_config_value(key: str, value):
+    """Deny config that would make a later plain `git push` force-update refs.
+
+    `value` None means the key is given with no value (`git -c remote.x.mirror`),
+    which git reads as true.
+    """
+    if PUSH_KEY.fullmatch(key) and (value or "").lstrip().startswith("+"):
+        deny(
+            f"setting {key} to a '+' refspec turns every later `git push` into a "
+            "force-push; disabled without explicit approval. Drop the '+', or run it "
+            "yourself in a terminal."
+        )
+    if MIRROR_KEY.fullmatch(key) and (value is None or value.strip().lower() not in FALSE):
+        deny(
+            f"setting {key} makes every later `git push` a mirror push, which "
+            "force-pushes every ref; disabled without explicit approval. If "
+            "intentional, run it yourself in a terminal."
+        )
+    if ALIAS_KEY.fullmatch(key) and value:
+        # A git alias runs `git <value>`; a '!' alias runs <value> in a shell.
+        expansion = value[1:] if value.startswith("!") else "git " + value
+        for segment in split_segments(expansion):
+            tokens = tokenize(segment)
+            if tokens:
+                check_push_routes(tokens)
+
+
+def check_hidden_config(key: str):
+    """Deny a forcing-capable key whose value the hook cannot see (env vars)."""
+    if any(k.fullmatch(key) for k in (PUSH_KEY, MIRROR_KEY, ALIAS_KEY)):
+        deny(
+            f"{key} is set from an environment variable this hook can't read, so it "
+            "could hold a force-push refspec, mirror mode, or forcing alias. Pass it "
+            "with `git -c {key}=<value>` instead, or run it yourself in a terminal."
+        )
+
+
+def check_config_overrides(global_opts):
+    """Check one-off config given to git itself: -c and --config-env."""
+    for i, opt in enumerate(global_opts):
+        nxt = global_opts[i + 1] if i + 1 < len(global_opts) else None
+        if opt == "-c" and nxt is not None:
+            key, sep, value = nxt.partition("=")
+            check_config_value(key, value if sep else None)
+        elif opt == "--config-env" and nxt is not None:
+            check_hidden_config(nxt.partition("=")[0])
+        elif opt.startswith("--config-env="):
+            check_hidden_config(opt[len("--config-env="):].partition("=")[0])
+
+
+def check_env_config(tokens):
+    """Check config passed through GIT_CONFIG_KEY_<n> / GIT_CONFIG_PARAMETERS."""
+    for t in tokens:
+        m = ENV_CONFIG_KEY.match(t)
+        if m:
+            check_hidden_config(m.group(1))
+        elif t.startswith("GIT_CONFIG_PARAMETERS="):
+            # Entries are shell-quoted: 'key'='value' or the older 'key=value'.
+            for part in t.split("'"):
+                check_hidden_config(part.partition("=")[0])
+
+
+def check_config_set(args):
+    """Deny `git config` storing a key that would make a later push force."""
+    positional = [a for a in args if not a.startswith("-")]
+    if positional[:1] in (["get"], ["unset"], ["list"]) or any(
+        a.startswith(("--get", "--unset")) for a in args
+    ):
+        return  # reading or removing a key never makes a push force
+    for i, arg in enumerate(args):
+        if any(k.fullmatch(arg) for k in (PUSH_KEY, MIRROR_KEY, ALIAS_KEY)):
+            value = next((a for a in args[i + 1:] if not a.startswith("-")), None)
+            if value is not None:  # no value is a read: `git config <key>`
+                check_config_value(arg, value)
+
+
+def check_remote_add_mirror(args):
+    """Deny `git remote add --mirror[=push]`, which sets remote.<name>.mirror."""
+    positional = [a for a in args if not a.startswith("-")]
+    if positional[:1] != ["add"]:
+        return
+    for arg in args:
+        name, _, value = arg[2:].partition("=") if arg.startswith("--") else ("", "", "")
+        if name and "mirror".startswith(name) and value != "fetch":
+            deny(
+                f"`git remote add {arg}` makes every push to that remote a mirror "
+                "push, which force-pushes every ref; disabled without explicit "
+                "approval. Use --mirror=fetch, or run it yourself in a terminal."
+            )
+
+
+def check_push_routes(tokens):
+    """Every force-push route in one command segment, including stored config."""
+    check_env_config(tokens)
+    sub, _, sub_args, global_opts = parse_git(tokens)
+    check_config_overrides(global_opts)
+    if sub == "push":
+        check_force_push([t for t in tokens if t.startswith("-")], sub_args)
+    elif sub == "config":
+        check_config_set(sub_args)
+    elif sub == "remote":
+        check_remote_add_mirror(sub_args)
 
 
 def check_add_secrets(tokens, repo=None):
@@ -313,7 +445,7 @@ def check_destructive(tokens):
             deny("`truncate` is disabled without approval (can zero out files).")
 
     # git reset --hard / git clean -fd
-    sub, _, _ = parse_git(toks)
+    sub = parse_git(toks)[0]
     if sub == "reset" and "--hard" in toks:
         deny("`git reset --hard` discards changes irreversibly — disabled without approval.")
     if sub == "clean":
@@ -353,16 +485,14 @@ def main() -> None:
 
         check_destructive(tokens)
         check_sql_drop(segment, tokens)
+        check_push_routes(tokens)
 
-        sub, repo_c, sub_args = parse_git(tokens)
+        sub, repo_c, _, _ = parse_git(tokens)
         if sub is None:
             continue
         repo = resolve_repo(repo_c, envelope)
 
-        if sub == "push":
-            flags = [t for t in tokens if t.startswith("-")]
-            check_force_push(flags, sub_args)
-        elif sub == "commit":
+        if sub == "commit":
             check_commit_on_main(repo)
             amend_all = any(
                 t in ("-a", "--all") or re.match(r"^-[a-zA-Z]*a", t) for t in tokens
