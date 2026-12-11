@@ -20,7 +20,7 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply kevin
 
 ## Machine types
 
-Chezmoi prompts for a machine type (`home`, `work`, `consulting`) on first init. Templates use this to conditionally include machine-specific config (e.g. Brewfile extras, zshrc paths).
+Chezmoi prompts for a machine type (`home`, `work`, `consulting`) on first init. Templates use this to conditionally include machine-specific config (e.g. Brewfile extras). `~/.zshrc` is a plain file: it sources `~/.zsh/machine.zsh`, which sets `DOTFILES_PROFILE`, and branches on that at startup. The variable is not exported, so scripts and other templates should keep using chezmoi's `.machine`.
 
 ## AI behavior profiles
 
