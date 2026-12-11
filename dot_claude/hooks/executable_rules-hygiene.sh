@@ -57,7 +57,8 @@ if $interactive && [ -f "$MEMORY_FILE" ] && [ -r "$MEMORY_FILE" ]; then
       echo "  Snapshot taken: $backup"
       echo "  After the requested work in your first response is done (in plan mode, after the plan is approved)," \
         "consolidate this memory directory with the consolidate-memory skill, or without it: merge duplicates," \
-        "retire stale or finished-project memories, convert relative dates to absolute, and tidy the index." \
+        "retire stale or finished-project memories (including Saved Plans rows marked Done), convert relative dates" \
+        "to absolute, and tidy the index." \
         "Do not delete memory files created or edited in this session: the snapshot predates them."
       echo "  Target: MEMORY.md under $MEMORY_LINES_TARGET lines and $MEMORY_BYTES_TARGET bytes." \
         "Report what was merged or pruned, and the snapshot path, in one line."
