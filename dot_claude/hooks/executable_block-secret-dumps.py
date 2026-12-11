@@ -18,7 +18,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    allow, bash_command, command_argvs, command_name, deny, read_payload,
+    WRAPPERS, allow, bash_command, command_argvs, command_name, deny, lead_index,
+    read_payload,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -146,13 +147,20 @@ def ps_args_show_env(args) -> bool:
 
 
 def ps_shows_environment(argvs) -> bool:
-    return any(
-        is_command(w, "ps")
-        and (i == 0 or command_name(argv[i - 1]) not in PS_OWNERS)
-        and ps_args_show_env(argv[i + 1:])
-        for argv in argvs
-        for i, w in enumerate(argv)
-    )
+    """ps as the command (`ps e`, `sudo ps e`, `ssh host ps e`), not as an argument
+    (`grep ps e`) or another tool's subcommand (`docker compose -f x ps web`)."""
+    for argv in argvs:
+        lead = lead_index(argv)
+        if lead == len(argv):
+            continue
+        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
+        for i in range(lead, len(argv)):
+            if command_name(argv[i]) in PS_OWNERS:
+                break
+            if (is_command(argv[i], "ps") and (i == lead or wrapped)
+                    and ps_args_show_env(argv[i + 1:])):
+                return True
+    return False
 
 
 # --- /proc/<pid>/environ (text-based) -----------------------------------------------
@@ -163,7 +171,7 @@ def ps_shows_environment(argvs) -> bool:
 # pattern that expands to it (`env*`, `e?viron`, `[^x]nviron`, `env{iron,}`), or
 # through a variable in a /proc path's last part (`/proc/1/${e}iron`).
 PROC = re.compile(r"/proc(?![\w.-])")
-PATH_ENVIRON = re.compile(r"/environ\b")
+PATH_ENVIRON = re.compile(r"/environ(?![\w.-])")  # not src/environ.py
 ENVIRON_WORD = re.compile(r"(?<![\w.])environ\b")  # not os.environ
 GLOB = re.compile(r"[*?\[{]")
 WORD_SEP = re.compile(r"[\s;&|()<>'\"`]+")

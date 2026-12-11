@@ -32,7 +32,10 @@ from _hookio import allow, bash_command, command_argvs, command_name, read_paylo
 from _hookio import deny as _deny  # noqa: E402
 
 GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
-CWD = "."  # the command's working directory; set once in main()
+# Shell state while walking one command line: the working directory (from the
+# envelope, then each `cd`) and variables set with `export`.
+CWD = "."
+SHELL_ENV = {}
 
 # git global options that consume the FOLLOWING token as their argument; we skip
 # both so the real subcommand isn't misread (e.g. `git -C /path commit`).
@@ -307,7 +310,8 @@ def check_force_push(flags, push_args):
             )
     for arg in push_args:
         name, _ = long_opt(arg)
-        if name.startswith("for"):  # --force, --force-with-lease and their prefixes
+        if len(name) >= 3 and (abbreviates(name, "force")
+                               or abbreviates(name, "force-with-lease")):
             deny(
                 f"force-push via {arg!r} (an abbreviation of --force or "
                 "--force-with-lease) is disabled without explicit approval. If "
@@ -327,46 +331,67 @@ def check_force_push(flags, push_args):
             )
 
 
+def track_shell_state(argv):
+    """Follow `cd` and `export` through one command line, so a later git command's
+    config is read where, and with the environment, it will actually run."""
+    global CWD
+    if not argv:
+        return
+    name = command_name(argv[0])
+    if name in ("cd", "pushd"):
+        target = argv[1] if len(argv) > 1 else "~"
+        CWD = os.path.join(CWD, os.path.expanduser(target))
+    elif name == "export":
+        for arg in argv[1:]:
+            m = ASSIGNMENT.fullmatch(arg)
+            if m:
+                SHELL_ENV[m.group(1)] = m.group(2)
+
+
 def config_scope(tokens, global_opts):
-    """The global options and env assignments that decide which config the git
-    command in tokens reads, as a hashable (opts, env) pair."""
+    """Where and how the git command in tokens reads config, as a hashable
+    (cwd, global options, env) triple: the cwd after any earlier `cd`, its -c/-C
+    style options, and exported plus inline env assignments."""
     opts = []
     for i, opt in enumerate(global_opts):
         if opt in CONFIG_SCOPE_OPTS and i + 1 < len(global_opts):
             opts += [opt, global_opts[i + 1]]
         elif opt.startswith(CONFIG_SCOPE_EQ):
             opts.append(opt)
-    env = {}
+    env = dict(SHELL_ENV)
     for t in tokens:
         if is_git(t):
             break
         m = ASSIGNMENT.fullmatch(t)
         if m:
             env[m.group(1)] = m.group(2)
-    return tuple(opts), tuple(env.items())
+    return CWD, tuple(opts), tuple(env.items())
 
 
 @functools.lru_cache(maxsize=None)
 def read_config(scope, *args):
-    """`git config <args>` as the command would see it: same cwd, -c/-C options
-    and env prefix (GIT_CONFIG_GLOBAL=..., HOME=...). None on any failure."""
-    opts, env = scope
-    return run_git(CWD, *opts, "config", *args, env=dict(env))
+    """`git config <args>` as the command would see it (GIT_CONFIG_GLOBAL=...,
+    HOME=..., -c include.path=... all apply). None on any failure."""
+    cwd, opts, env = scope
+    return run_git(cwd, *opts, "config", *args, env=dict(env))
 
 
-def push_remote(push_args):
-    """The remote a push names, or None when it pushes to the default."""
+def push_target(push_args):
+    """(remote, names_refspecs) for a push: the remote it names (None for the
+    default) and whether it names refspecs, which make git ignore the remote's
+    configured push refspecs."""
+    positional, repo = [], None
     it = iter(push_args)
     for arg in it:
         if arg == "--repo":
-            return next(it, None)
-        if arg.startswith("--repo="):
-            return arg[len("--repo="):]
-        if arg in PUSH_VALUE_OPTS:
+            repo = next(it, None)
+        elif arg.startswith("--repo="):
+            repo = arg[len("--repo="):]
+        elif arg in PUSH_VALUE_OPTS:
             next(it, None)
         elif not arg.startswith("-"):
-            return arg
-    return None
+            positional.append(arg)
+    return (positional[0] if positional else repo), len(positional) > 1
 
 
 def check_stored_push_config(scope, push_args):
@@ -376,12 +401,14 @@ def check_stored_push_config(scope, push_args):
     caught however it got there: git config, an include file, GIT_CONFIG_GLOBAL,
     or an edited .git/config. A push naming no remote checks every remote.
     """
-    remote = push_remote(push_args)
+    remote, names_refspecs = push_target(push_args)
     out = read_config(scope, "--get-regexp", r"^remote\..*\.(push|mirror)$")
     for line in (out or "").splitlines():
         key, sep, value = line.partition(" ")
         if remote is not None and key[len("remote."):key.rfind(".")] != remote:
             continue
+        if names_refspecs and PUSH_KEY.fullmatch(key):
+            continue  # refspecs on the command line replace remote.<name>.push
         if forces_push(key, value if sep else None):  # a bare `mirror` line is true
             deny(
                 f"this push would force-push: git config sets {key} = {value!r}. "
@@ -401,7 +428,7 @@ def check_alias_call(sub, sub_args, global_opts, scope, depth):
     if depth >= MAX_ALIAS_DEPTH:
         deny(f"git alias {sub!r} expands through too many aliases to check; run it "
              "yourself in a terminal.")
-    env = [f"{k}={v}" for k, v in scope[1]]
+    env = [f"{k}={v}" for k, v in scope[2]]
     for argv in alias_argvs(value, [*env, "git", *global_opts], sub_args):
         check_argv(argv, depth + 1)
 
@@ -619,22 +646,28 @@ def main() -> None:
     cmd = bash_command(envelope)
     if not cmd:
         allow()
-    CWD = resolve_repo(None, envelope)
+    start = resolve_repo(None, envelope)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
-    # segments the plain split below can't parse. The plain split stays too: it
-    # keeps every block it made before, and it keeps `git push 2>&1 -f` whole,
-    # where this split ends the command at the redirect. Config reads are cached,
-    # so the second pass costs no extra git calls. Unbalanced quotes still get the
-    # push checks on a best-effort split, but not the destructive-command checks,
-    # which fail open on unparseable input as before.
+    # segments the plain split below can't parse. The plain split stays too, so
+    # every block it made before still holds; config reads are cached, so it costs
+    # no extra git calls. Unbalanced quotes still get the push checks on a
+    # best-effort split, but not the destructive-command checks, which fail open
+    # on unparseable input as before.
+    CWD = start
     try:
         for argv in command_argvs(cmd, fallback=False):
+            track_shell_state(argv)
             check_argv(argv)
     except ValueError:
+        CWD = start
+        SHELL_ENV.clear()
         for argv in command_argvs(cmd):
+            track_shell_state(argv)
             check_push_routes(argv)
 
+    CWD = start
+    SHELL_ENV.clear()
     for segment in split_segments(cmd):
         if not segment.strip():
             continue
@@ -642,6 +675,7 @@ def main() -> None:
         if tokens is None:
             continue  # couldn't parse quoting — fail open
 
+        track_shell_state(tokens)
         check_destructive(tokens)
         check_sql_drop(segment, tokens)
         check_push_routes(tokens)

@@ -73,39 +73,74 @@ def command_name(word: str) -> str:
     return word.lstrip("\\").rsplit("/", 1)[-1]
 
 
-# Characters that end a simple command: ; & | ( ) < > ` and newline.
+# Characters shlex splits out as punctuation. A run of them ends a simple command,
+# unless it is a redirection (<, >, 2>&1, &>), which only consumes its target word.
 _PUNCT = ";&|()<>`\n"
+_REDIRECT = set("<>&|")
 # Commands whose quoted arguments are themselves shell commands.
 _RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch"}
+# Commands that run the command given after them: `sudo bash -c ...`, `env A=1 ps e`.
+WRAPPERS = {"sudo", "doas", "env", "nohup", "nice", "time", "timeout", "xargs", "exec",
+            "command", "stdbuf", "ionice", "watch"}
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def lead_index(argv) -> int:
+    """Index of the command word: the first word that isn't a VAR=value prefix
+    (len(argv) when there is none)."""
+    return next((i for i, w in enumerate(argv) if not _ASSIGNMENT.match(w)), len(argv))
+
+
+def _runs_commands(argv) -> bool:
+    """True if argv's quoted arguments are commands: a runner leads it, or a
+    wrapper leads it and a runner follows (`sudo -u root bash -c '...'`)."""
+    i = lead_index(argv)
+    lead = command_name(argv[i]) if i < len(argv) else ""
+    return lead in _RUNNERS or (
+        lead in WRAPPERS and any(command_name(a) in _RUNNERS for a in argv[i + 1:])
+    )
 
 
 def command_argvs(cmd: str, fallback: bool = True):
     """Yield the argv of each simple command in cmd, with quoting resolved.
 
     Quote-aware, so `git commit -m "fix; ps e"` is one command whose message is
-    one word. A quoted argument of sh -c, eval, ssh and the like is split and
-    yielded too, so `bash -c 'git push -f'` is seen as the push it runs. With
+    one word. Redirections and their targets are dropped, so `git push 2>&1 -f`
+    keeps its -f. The quoted arguments of sh -c, eval, ssh and the like are split
+    and yielded too, so `bash -c 'git push -f'` is seen as the push it runs. With
     unbalanced quotes, falls back to splitting on whitespace and punctuation,
-    or raises ValueError when `fallback` is False.
+    or raises ValueError when `fallback` is False. `#` is not treated as a
+    comment: checking comment text as a command can over-block, but never hides
+    a command the way a `#` inside a word (`a#b; git push -f`) would.
     """
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=_PUNCT)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
+    lex.commenters = ""
     try:
         tokens = list(lex)
     except ValueError:
         if not fallback:
             raise
         tokens = re.findall(r"[^\s;&|()<>`]+|\n", cmd)
-    argv = []
+    argv, redirect_target = [], False
     for tok in tokens + ["\n"]:
         if not tok or tok.strip(_PUNCT):  # a word ('' is a quoted empty argument)
-            argv.append(tok)
+            if redirect_target:
+                redirect_target = False  # the file or fd a redirection names
+            else:
+                argv.append(tok)
             continue
+        if set(tok) <= _REDIRECT and ("<" in tok or ">" in tok):
+            if argv and argv[-1].isdigit():
+                argv.pop()  # the fd in 2>&1
+            redirect_target = True
+            continue
+        redirect_target = False
         if not argv:
             continue
         yield argv
-        if any(command_name(a) in _RUNNERS for a in argv):
+        if _runs_commands(argv):
             for arg in argv:
                 if any(c.isspace() for c in arg):
                     yield from command_argvs(arg, fallback)
