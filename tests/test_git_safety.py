@@ -42,7 +42,6 @@ class GitSafetyTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = self._tmp.name
-        self.main = make_repo(self.tmp, "main")
         self.feature = make_repo(self.tmp, "feat/x")
 
     def tearDown(self):
@@ -61,11 +60,14 @@ class GitSafetyTestCase(unittest.TestCase):
 
     def assertAllowed(self, command, cwd=None):
         res = self.hook(command, cwd)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "", f"expected silent allow for {command!r}")
+        self.assertTrue(res.allowed, f"expected silent allow for {command!r}: {res.stdout}{res.stderr}")
 
 
 class CommitOnMainTest(GitSafetyTestCase):
+    def setUp(self):
+        super().setUp()
+        self.main = make_repo(self.tmp, "main")
+
     def test_commit_on_main_is_denied(self):
         for command in (
             "git commit -m 'msg'",
@@ -205,8 +207,7 @@ class FailOpenTest(GitSafetyTestCase):
                         {"tool_input": {"command": 42}}):
             with self.subTest(payload=payload):
                 res = run_hook(HOOK, payload, env=GIT_ENV)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "")
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
     def test_unparseable_quoting_fails_open(self):
         self.assertAllowed("rm -rf 'unterminated")

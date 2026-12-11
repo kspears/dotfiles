@@ -49,7 +49,7 @@ class PlanReviewGateTest(unittest.TestCase):
     def test_reviewed_plan_is_allowed(self):
         path = self.plan("quick-fox.md", reviewed=True)
         res = self.gate({"tool_input": {"planFilePath": path}})
-        self.assertEqual(res.stdout.strip(), "")
+        self.assertTrue(res.allowed)
 
     def test_plan_path_outside_plans_dir_is_honoured(self):
         path = os.path.join(self.home, "elsewhere.md")
@@ -59,7 +59,7 @@ class PlanReviewGateTest(unittest.TestCase):
 
     def test_missing_plan_file_is_allowed(self):
         res = self.gate({"tool_input": {"planFilePath": os.path.join(self.plans, "gone.md")}})
-        self.assertEqual(res.stdout.strip(), "")
+        self.assertTrue(res.allowed)
 
     def test_transcript_fallback_uses_last_plan_named(self):
         self.plan("old-plan.md", reviewed=True)
@@ -78,7 +78,7 @@ class PlanReviewGateTest(unittest.TestCase):
         self.plan("new-plan.md", reviewed=True)
         transcript = self.transcript("see .claude/plans/new-plan.md")
         res = self.gate({"tool_input": {}, "transcript_path": transcript})
-        self.assertEqual(res.stdout.strip(), "")
+        self.assertTrue(res.allowed)
 
     def test_never_guesses_without_a_signal(self):
         self.plan("unreviewed.md", reviewed=False)
@@ -88,13 +88,13 @@ class PlanReviewGateTest(unittest.TestCase):
             {"tool_input": {}, "transcript_path": os.path.join(self.home, "missing.jsonl")},
         ):
             with self.subTest(payload=payload):
-                self.assertEqual(self.gate(payload).stdout.strip(), "")
+                self.assertTrue(self.gate(payload).allowed)
 
     def test_malformed_envelopes_are_allowed(self):
         self.plan("unreviewed.md", reviewed=False)
         for payload in ("", "not json", "[]", {"tool_input": "oops"}):
             with self.subTest(payload=payload):
-                self.assertEqual(self.gate(payload).stdout.strip(), "")
+                self.assertTrue(self.gate(payload).allowed)
 
 
 if __name__ == "__main__":

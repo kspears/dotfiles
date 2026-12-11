@@ -56,14 +56,13 @@ class RedactSecretsTest(unittest.TestCase):
                 )
 
     def test_env_assignments_keep_the_name_and_drop_the_value(self):
-        for line, value in (
-            ("GITHUB_TOKEN=abc123xyz", "abc123xyz"),
-            ("export DB_PASSWORD = hunter2", "hunter2"),
-            ("aws_secret=s3cr3t", "s3cr3t"),
-            ("API_KEY=k3y,other", "k3y"),
+        for line, name, value in (
+            ("GITHUB_TOKEN=abc123xyz", "GITHUB_TOKEN", "abc123xyz"),
+            ("export DB_PASSWORD = hunter2", "DB_PASSWORD", "hunter2"),
+            ("aws_secret=s3cr3t", "aws_secret", "s3cr3t"),
+            ("API_KEY=k3y,other", "API_KEY", "k3y"),
         ):
             with self.subTest(line=line):
-                name = line.split("=")[0].split()[-1]
                 self.assertRedacted({"stdout": line}, value, keeps=(name,))
 
     def test_nested_and_string_responses_are_walked(self):
@@ -85,15 +84,13 @@ class RedactSecretsTest(unittest.TestCase):
         ):
             with self.subTest(response=response):
                 res = run_hook(HOOK, post(response))
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "")
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_name": "Bash"}):
             with self.subTest(payload=payload):
                 res = run_hook(HOOK, payload)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "")
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

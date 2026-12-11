@@ -26,6 +26,11 @@ class HookResult:
         return json.loads(self.stdout) if self.stdout.strip() else None
 
     @property
+    def allowed(self) -> bool:
+        """True for a silent passthrough: exit 0 and nothing on stdout."""
+        return self.returncode == 0 and not self.stdout.strip()
+
+    @property
     def denied(self) -> bool:
         """True when stdout is exactly the PreToolUse deny envelope.
 
@@ -56,8 +61,7 @@ def run_hook(name: str, payload, env=None) -> HookResult:
     """
     script = os.path.join(HOOKS_DIR, "executable_" + name)
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
-    # -B: the hooks import _hookio, and bytecode written into the source tree
-    # would otherwise be picked up by chezmoi.
+    # -B: the hooks import _hookio; keep its bytecode out of the source tree.
     res = subprocess.run(
         [sys.executable, "-B", script],
         input=stdin,

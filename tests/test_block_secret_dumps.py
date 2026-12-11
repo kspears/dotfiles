@@ -53,16 +53,14 @@ class BlockSecretDumpsTest(unittest.TestCase):
         for command in ALLOWED:
             with self.subTest(command=command):
                 res = run_hook(HOOK, bash_payload(command))
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "")
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_input": None},
                         {"tool_input": {"command": ["systemctl", "show"]}}):
             with self.subTest(payload=payload):
                 res = run_hook(HOOK, payload)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "")
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

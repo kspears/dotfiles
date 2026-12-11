@@ -47,15 +47,7 @@ for profile in "${profiles[@]}"; do
   grep -q "machine = \"$profile\"" "$root/chezmoi.toml"
   chezmoi apply "${common[@]}" --destination "$dest" --exclude scripts
 
-  for script in "$src"/.chezmoiscripts/*; do
-    name="$(basename "$script")"
-    if [[ "$name" == *.tmpl ]]; then
-      chezmoi execute-template "${common[@]}" < "$script" > "$root/scripts/${name%.tmpl}"
-    else
-      cp "$script" "$root/scripts/$name"
-    fi
-  done
-
+  # Every template is rendered exactly once, here; the steps below copy from it.
   while IFS= read -r -d '' tmpl; do
     rel="${tmpl#"$src"/}"
     mkdir -p "$root/templates/$(dirname "$rel")"
@@ -63,9 +55,17 @@ for profile in "${profiles[@]}"; do
   done < <(find "$src" \( -path "$src/.git" -o -path "$src/build" \) -prune \
     -o -name '*.tmpl' ! -name .chezmoi.toml.tmpl -type f -print0)
 
+  for script in "$src"/.chezmoiscripts/*; do
+    name="$(basename "$script")"
+    if [[ "$name" == *.tmpl ]]; then
+      cp "$root/templates/.chezmoiscripts/${name%.tmpl}" "$root/scripts/"
+    else
+      cp "$script" "$root/scripts/"
+    fi
+  done
+
   modify="$root/modify_settings.py"
-  chezmoi execute-template "${common[@]}" \
-    < "$src/dot_claude/modify_private_settings.json.tmpl" > "$modify"
+  cp "$root/templates/dot_claude/modify_private_settings.json" "$modify"
   python3 "$src/ci/check_modify_settings.py" "$modify" "$dest"
 done
 

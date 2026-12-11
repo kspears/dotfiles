@@ -20,21 +20,23 @@ for root in "$out"/*/; do
   root="${root%/}"
   profile="$(basename "$root")"
   zsh_files=() sh_files=() py_files=() json_files=()
+  inputs=("$root/dest" "$root/scripts" "$root/modify_settings.py")
 
   # find runs in a process substitution, where set -e cannot see it fail.
-  for path in "$root/dest" "$root/scripts" "$root/modify_settings.py"; do
+  for path in "${inputs[@]}"; do
     [[ -e "$path" ]] || { echo "[$profile] missing $path; rerun ci/render.sh" >&2; exit 1; }
   done
 
   # -type f skips the skill symlinks, which point back into the source tree.
   while IFS= read -r -d '' f; do
-    first="$(head -n 1 "$f")"
     case "$f" in
       *.json) json_files+=("$f"); continue ;;
       *.py) py_files+=("$f"); continue ;;
       *.sh) sh_files+=("$f"); continue ;;
       *.zsh | */.zshrc | */.zshenv) zsh_files+=("$f"); continue ;;
     esac
+    first=""
+    IFS= read -r first < "$f" || true
     case "$first" in
       '#!'*zsh*) zsh_files+=("$f") ;;
       '#!'*python*) py_files+=("$f") ;;
@@ -46,7 +48,7 @@ for root in "$out"/*/; do
         fi
         ;;
     esac
-  done < <(find "$root/dest" "$root/scripts" "$root/modify_settings.py" -type f -print0)
+  done < <(find "${inputs[@]}" -type f -print0)
 
   # An empty bucket means classification broke, not that everything passed.
   if ((${#zsh_files[@]} == 0 || ${#sh_files[@]} == 0 || ${#py_files[@]} == 0 || ${#json_files[@]} == 0)); then
