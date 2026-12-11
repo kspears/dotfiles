@@ -62,3 +62,22 @@ changes which catalog is active; it does not migrate skills between them.
 ```sh
 chezmoi update
 ```
+
+## Checking changes
+
+```sh
+just check
+```
+
+This is the same gate CI runs on every pull request. It renders the `home`, `work`
+and `consulting` profiles into `build/render/` with a throwaway chezmoi config and
+a temporary `HOME` (scripts are not run, and your real home directory is never
+touched), then:
+
+- `just lint` runs `zsh -n`, `shellcheck`, `py_compile` and a JSON parse over the
+  rendered files, picked by name and shebang
+- `just test` runs the behavior tests for the Claude Code hooks in `tests/`
+
+It needs `chezmoi`, `just`, `zsh`, `shellcheck` and `python3`. A template error in
+any profile fails the gate, so it catches problems before anyone applies on that
+kind of machine.

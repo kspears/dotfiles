@@ -1,0 +1,42 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CHEZMOI_VERSION: 2.74.2
+      CHEZMOI_SHA256: 5f2024119a1860f18f2243b892dd43a79f0fefe2ebef9786ee143f4d5fd69ccb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zsh, shellcheck and just
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh shellcheck just
+
+      - name: Install chezmoi
+        run: |
+          tarball="chezmoi_${CHEZMOI_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" \
+            "https://github.com/twpayne/chezmoi/releases/download/v${CHEZMOI_VERSION}/$tarball"
+          echo "$CHEZMOI_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          sudo tar -xzf "$RUNNER_TEMP/$tarball" -C /usr/local/bin chezmoi
+          chezmoi --version
+
+      - name: just check
+        run: just check

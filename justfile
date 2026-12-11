@@ -1,0 +1,21 @@
+set positional-arguments
+
+# List recipes
+[private]
+default:
+    @just --list
+
+# Full CI gate: render every profile, lint the output, test the hooks
+check: lint test
+
+# Render home, work and consulting into build/render/ (never touches $HOME)
+render:
+    ci/render.sh
+
+# Static checks on rendered output: zsh -n, shellcheck, py_compile, JSON
+lint: render
+    ci/lint.sh
+
+# Behavior tests for the Claude Code hooks; extra args go to unittest (e.g. -k redact)
+test *args:
+    python3 -m unittest discover -s tests "$@"

@@ -16,6 +16,7 @@ shellcheck "$src"/ci/*.sh
 
 status=0
 for root in "$out"/*/; do
+  root="${root%/}"
   profile="$(basename "$root")"
   zsh_files=() sh_files=() py_files=() json_files=()
 
