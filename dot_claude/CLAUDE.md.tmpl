@@ -67,8 +67,14 @@
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the
   agent-native store named in the shared rules.
 {{ if ne .machine "work" -}}
-- When the `rules-hygiene.sh` SessionStart hook reports that `MEMORY.md` is over its threshold
-  (120 lines or 15 KB, about 60% of the 200-line / 25 KB load cap), run the `consolidate-memory`
-  skill once the user's first request is done, without asking. Report what it merged or pruned in
-  one line.
+- When the `rules-hygiene.sh` SessionStart hook prints a memory hygiene check, consolidate memory
+  in that interactive session at the end of the first response, after the requested work is done
+  (in plan mode, after the plan is approved). Skip it in `claude -p` and SDK runs.
+  - Use the `consolidate-memory` skill if it is available; otherwise merge duplicates, retire
+    stale or finished-project memories, convert relative dates to absolute, and tidy the index.
+  - Aim for an index around two-thirds of the hook's thresholds, so the check does not fire again
+    the next day.
+  - The hook snapshots the memory directory first, so merging, rewriting, and deleting files
+    inside that directory needs no confirmation. This exception covers only that directory.
+  - Report what was merged or pruned, and the snapshot path, in one line.
 {{ end -}}
