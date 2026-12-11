@@ -2,14 +2,22 @@
 # Render every machine profile into build/render/<profile>/ without touching $HOME.
 #
 # For each profile: init a throwaway chezmoi config, apply into a temp destination
-# (scripts excluded, so nothing is installed or executed), render the .chezmoiscripts
-# templates on their own, and exercise the settings.json modify_ script against an
-# empty and a sample input. Any template error in any profile fails the run.
+# (run_ scripts excluded, so nothing is installed or executed), render every *.tmpl
+# on its own so templates the OS filter skips (e.g. the macOS-only Brewfile on a
+# Linux runner) are still executed, and exercise the settings.json modify_ script
+# against empty and sample input. Any template error in any profile fails the run.
 set -euo pipefail
 
 src="$(cd "$(dirname "$0")/.." && pwd)"
 out="$src/build/render"
-profiles=(home work consulting)
+# The profile list comes from the prompt in .chezmoi.toml.tmpl, so a new profile
+# is rendered without editing this script.
+# shellcheck disable=SC2016 # the $ is a literal in the sed pattern
+read -r -a profiles <<< "$(sed -n 's/.*\$choices := list \(.*\) -}}.*/\1/p' "$src/.chezmoi.toml.tmpl" | tr -d '"')"
+if ((${#profiles[@]} == 0)); then
+  echo "could not read the machine choices from .chezmoi.toml.tmpl" >&2
+  exit 1
+fi
 
 rm -rf "$out"
 mkdir -p "$out"
@@ -18,7 +26,7 @@ for profile in "${profiles[@]}"; do
   echo "==> render $profile"
   root="$out/$profile"
   dest="$root/dest"
-  mkdir -p "$dest" "$root/home" "$root/scripts"
+  mkdir -p "$dest" "$root/home" "$root/scripts" "$root/templates"
 
   # A private HOME keeps chezmoi's defaults (config, state, cache) and every
   # .chezmoi.homeDir reference inside the temp tree.
@@ -33,7 +41,9 @@ for profile in "${profiles[@]}"; do
     --no-tty
   )
 
-  chezmoi init "${common[@]}" --promptChoice "Which machine type=$profile"
+  # stdin from /dev/null: if the prompt text drifts from this answer, init fails
+  # instead of waiting on a terminal or silently taking the default.
+  chezmoi init "${common[@]}" --promptChoice "Which machine type=$profile" < /dev/null
   grep -q "machine = \"$profile\"" "$root/chezmoi.toml"
   chezmoi apply "${common[@]}" --destination "$dest" --exclude scripts
 
@@ -45,6 +55,13 @@ for profile in "${profiles[@]}"; do
       cp "$script" "$root/scripts/$name"
     fi
   done
+
+  while IFS= read -r -d '' tmpl; do
+    rel="${tmpl#"$src"/}"
+    mkdir -p "$root/templates/$(dirname "$rel")"
+    chezmoi execute-template "${common[@]}" < "$tmpl" > "$root/templates/${rel%.tmpl}"
+  done < <(find "$src" \( -path "$src/.git" -o -path "$src/build" \) -prune \
+    -o -name '*.tmpl' ! -name .chezmoi.toml.tmpl -type f -print0)
 
   modify="$root/modify_settings.py"
   chezmoi execute-template "${common[@]}" \

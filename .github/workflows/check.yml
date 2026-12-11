@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR pushes are cancelled; every master commit keeps its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -19,15 +20,28 @@ jobs:
     env:
       CHEZMOI_VERSION: 2.74.2
       CHEZMOI_SHA256: 5f2024119a1860f18f2243b892dd43a79f0fefe2ebef9786ee143f4d5fd69ccb
+      SHELLCHECK_VERSION: 0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install zsh, shellcheck and just
+      - name: Install zsh and just
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh shellcheck just
+          sudo apt-get install -y -qq zsh just
+
+      # Pinned rather than apt so CI flags the same findings as a local run.
+      - name: Install shellcheck
+        run: |
+          tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$tarball"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          sudo tar -xJf "$RUNNER_TEMP/$tarball" -C /usr/local/bin --strip-components=1 \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          shellcheck --version
 
       - name: Install chezmoi
         run: |

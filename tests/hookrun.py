@@ -27,9 +27,21 @@ class HookResult:
 
     @property
     def denied(self) -> bool:
-        """True when stdout carries a PreToolUse deny envelope."""
-        out = self.output or {}
-        return out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+        """True when stdout is exactly the PreToolUse deny envelope.
+
+        Checked strictly: the harness ignores an envelope it does not recognise,
+        so a wrong event name or a missing key silently turns a deny into an allow.
+        """
+        out = self.output
+        if not isinstance(out, dict) or set(out) != {"hookSpecificOutput"}:
+            return False
+        spec = out["hookSpecificOutput"]
+        return (
+            set(spec) == {"hookEventName", "permissionDecision", "permissionDecisionReason"}
+            and spec["hookEventName"] == "PreToolUse"
+            and spec["permissionDecision"] == "deny"
+            and isinstance(spec["permissionDecisionReason"], str)
+        )
 
     @property
     def reason(self) -> str:
@@ -44,8 +56,10 @@ def run_hook(name: str, payload, env=None) -> HookResult:
     """
     script = os.path.join(HOOKS_DIR, "executable_" + name)
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
+    # -B: the hooks import _hookio, and bytecode written into the source tree
+    # would otherwise be picked up by chezmoi.
     res = subprocess.run(
-        [sys.executable, script],
+        [sys.executable, "-B", script],
         input=stdin,
         capture_output=True,
         text=True,

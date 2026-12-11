@@ -3,7 +3,8 @@
 #
 # Files are classified by name and shebang rather than listed, so a file added to
 # the repo is checked without touching this script: zsh -n for zsh, shellcheck for
-# sh/bash, py_compile for Python, and a parse for every JSON file.
+# sh/bash, py_compile for Python, and a parse for every JSON file. An executable
+# that fits none of those fails the run rather than going unchecked.
 set -euo pipefail
 
 src="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,18 +21,30 @@ for root in "$out"/*/; do
   profile="$(basename "$root")"
   zsh_files=() sh_files=() py_files=() json_files=()
 
+  # find runs in a process substitution, where set -e cannot see it fail.
+  for path in "$root/dest" "$root/scripts" "$root/modify_settings.py"; do
+    [[ -e "$path" ]] || { echo "[$profile] missing $path; rerun ci/render.sh" >&2; exit 1; }
+  done
+
   # -type f skips the skill symlinks, which point back into the source tree.
   while IFS= read -r -d '' f; do
     first="$(head -n 1 "$f")"
     case "$f" in
       *.json) json_files+=("$f"); continue ;;
       *.py) py_files+=("$f"); continue ;;
+      *.sh) sh_files+=("$f"); continue ;;
       *.zsh | */.zshrc | */.zshenv) zsh_files+=("$f"); continue ;;
     esac
     case "$first" in
       '#!'*zsh*) zsh_files+=("$f") ;;
       '#!'*python*) py_files+=("$f") ;;
       '#!'*bash* | '#!'*/sh | '#!'*' sh') sh_files+=("$f") ;;
+      *)
+        if [[ -x "$f" ]]; then
+          echo "[$profile] unclassified executable: ${f#"$root"}" >&2
+          status=1
+        fi
+        ;;
     esac
   done < <(find "$root/dest" "$root/scripts" "$root/modify_settings.py" -type f -print0)
 

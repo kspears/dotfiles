@@ -71,8 +71,8 @@ just check
 
 This is the same gate CI runs on every pull request. It renders the `home`, `work`
 and `consulting` profiles into `build/render/` with a throwaway chezmoi config and
-a temporary `HOME` (scripts are not run, and your real home directory is never
-touched), then:
+a temporary `HOME` (`run_` scripts are not executed, and your real home directory
+is never touched), then:
 
 - `just lint` runs `zsh -n`, `shellcheck`, `py_compile` and a JSON parse over the
   rendered files, picked by name and shebang

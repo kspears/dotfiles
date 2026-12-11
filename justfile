@@ -18,4 +18,4 @@ lint: render
 
 # Behavior tests for the Claude Code hooks; extra args go to unittest (e.g. -k redact)
 test *args:
-    python3 -m unittest discover -s tests "$@"
+    python3 -B -m unittest discover -s tests "$@"

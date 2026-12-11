@@ -6,6 +6,7 @@ build
 ci
 tests
 justfile
+**/__pycache__
 
 {{ if ne .machine "work" }}
 .zsh/bin/aws-sso-switch
