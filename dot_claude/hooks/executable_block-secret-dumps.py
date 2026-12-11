@@ -6,7 +6,9 @@ known secret-dumping patterns, returns a permissionDecision=deny payload with
 a short reason hinting at a safer alternative. Otherwise exits 0 silently so
 the tool call proceeds.
 
-Every matcher runs in linear time: a single-line command can be hundreds of KB.
+A single-line command can be hundreds of KB, so every matcher does work linear
+in its length (glob expansion has fixed caps): a hook that times out lets the
+command through.
 """
 import fnmatch
 import os
@@ -15,148 +17,13 @@ import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, bash_command, deny, read_payload  # noqa: E402
+from _hookio import allow, bash_command, command_argvs, deny, read_payload  # noqa: E402
 
 PREFIX = "blocked by secret-dump filter: "
-
-# Command separators, so flags of one command aren't read as another's.
-SEGMENT = re.compile(r"[;&|\n]")
-# Shell punctuation around a word: `$(cat /proc/self/env*)` -> /proc/self/env*.
-WORD_SEP = re.compile(r"[\s;&|()<>'\"`]+")
-
-
-def segment_words(text):
-    """Whitespace-split words of each command segment in text."""
-    for segment in SEGMENT.split(text):
-        words = segment.split()
-        if words:
-            yield words
 
 
 def is_command(word: str, name: str) -> bool:
     return word.lstrip("\\").rsplit("/", 1)[-1] == name
-
-
-# --- kubectl -----------------------------------------------------------------
-KUBECTL_OUTPUT = re.compile(r"(?:-o|--output)=?(?:yaml|json)", re.I)
-
-
-def is_secret_resource(word: str) -> bool:
-    """secret, secrets, secret/name, secrets.v1, or a list like configmaps,secrets."""
-    return not word.startswith("-") and any(
-        part.split("/")[0].split(".")[0].lower() in ("secret", "secrets")
-        for part in word.split(",")
-    )
-
-
-def kubectl_gets_secret_yaml(text: str) -> bool:
-    """`kubectl get` of a secret with -o yaml/json, flags in any order."""
-    for words in segment_words(text):
-        start = next((i for i, w in enumerate(words) if is_command(w, "kubectl")), None)
-        if start is None:
-            continue
-        args = words[start + 1:]
-        if "get" not in args or not any(is_secret_resource(a) for a in args):
-            continue
-        for i, arg in enumerate(args):
-            if KUBECTL_OUTPUT.fullmatch(arg):
-                return True
-            nxt = args[i + 1].lower() if i + 1 < len(args) else ""
-            if arg.lower() in ("-o", "--output") and nxt in ("yaml", "json"):
-                return True
-    return False
-
-
-# --- ps ------------------------------------------------------------------------
-# Options whose value is the next word (or the rest of the cluster). Union of
-# procps (Linux) and macOS ps, so `-o user` and `ps U kevin` aren't read as flags.
-PS_DASH_ARG = set("CGgOopqstUu")
-PS_BSD_ARG = set("OopqtUk")
-PS_LONG_NOARG = {"--forest", "--headers", "--no-headers", "--deselect", "--cumulative",
-                 "--context", "--info", "--help", "--version"}
-
-
-def ps_args_show_env(args) -> bool:
-    """True if ps args include BSD-style `e`/`E` or dash-style `-E`.
-
-    `-e` with a dash means "all processes" on both Linux and macOS, so `ps -ef`
-    stays allowed; without a dash (`ps e`, `ps auxe`) procps prints environments.
-    """
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        if arg.startswith("--"):
-            skip = "=" not in arg and arg not in PS_LONG_NOARG
-            continue
-        if arg.startswith("-"):
-            letters, env, takes_value = arg[1:], "E", PS_DASH_ARG
-        elif arg.isalpha():
-            letters, env, takes_value = arg, "eE", PS_BSD_ARG
-        else:
-            continue
-        for j, c in enumerate(letters):
-            if c in env:
-                return True
-            if c in takes_value:
-                skip = j == len(letters) - 1  # value is the next word
-                break
-    return False
-
-
-def ps_shows_environment(text: str) -> bool:
-    return any(
-        is_command(w, "ps") and ps_args_show_env(words[i + 1:])
-        for words in segment_words(text)
-        for i, w in enumerate(words)
-    )
-
-
-# --- /proc/<pid>/environ ---------------------------------------------------------
-# Two independent tests instead of one `/proc/.*environ` regex, which backtracks
-# from every /proc/ on a long line: the command mentions /proc, and it names
-# environ either outright (`cd /proc/self && cat environ`, `f=environ`) or as a
-# glob that expands to it (`env*`, `e?viron`, `[e]nviron`, `env{iron,}`).
-ENVIRON_WORD = re.compile(r"\benviron\b")
-GLOB = re.compile(r"[*?\[{]")
-GLOB_SYNTAX = re.compile(r"\[[!^]?\]?[^\]]*\]|[*?]")  # what a glob can match beyond literals
-BRACE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-MAX_BRACE_EXPANSIONS = 64
-
-
-def glob_matches_environ(pattern: str) -> bool:
-    """True if the shell pattern (globs and {a,b} braces) can expand to 'environ'."""
-    todo, expanded = [pattern], 0
-    while todo:
-        p = todo.pop()
-        m = BRACE.search(p)
-        if m is None:
-            # Cheap reject before fnmatch compiles a regex: every literal must
-            # be a letter of "environ". Shells negate with [^...] as well as
-            # [!...]; fnmatch reads a leading ^ as a literal.
-            if set(GLOB_SYNTAX.sub("", p)) <= set("environ") and fnmatch.fnmatchcase(
-                "environ", p.replace("[^", "[!")
-            ):
-                return True
-            continue
-        expanded += 1
-        if expanded > MAX_BRACE_EXPANSIONS:
-            return True  # too many braces to expand: assume the worst
-        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(","))
-    return False
-
-
-def reads_proc_environ(text: str) -> bool:
-    if "/proc" not in text:
-        return False
-    if ENVIRON_WORD.search(text):
-        return True
-    return any(
-        glob_matches_environ(word.rsplit("/", 1)[-1])
-        for word in WORD_SEP.split(text)
-        if GLOB.search(word)
-    )
 
 
 def head_then_tail(head, tail, stop):
@@ -186,14 +53,208 @@ def head_then_tail(head, tail, stop):
     return matches
 
 
+# --- kubectl (argv-based) ------------------------------------------------------
+KUBECTL_OUTPUT = re.compile(r"(?:-o|--output)=?(?:yaml|json)", re.I)
+# Flags whose value is the next word, so `-n secrets` isn't read as the resource.
+KUBECTL_VALUE_FLAGS = {
+    "-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig",
+    "-l", "--selector", "--field-selector", "-f", "--filename", "-c", "--container",
+    "-L", "--label-columns", "--sort-by", "-s", "--server", "--as", "--as-group",
+    "--template",
+}
+
+
+def is_secret_resource(word: str) -> bool:
+    """secret, secrets, secret/name, secrets.v1, or a list like configmaps,secrets."""
+    return not word.startswith("-") and any(
+        part.split("/")[0].split(".")[0].lower() in ("secret", "secrets")
+        for part in word.split(",")
+    )
+
+
+def kubectl_gets_secret_yaml(argvs) -> bool:
+    """`kubectl get` of a secret with -o yaml/json, flags in any order."""
+    for argv in argvs:
+        start = next((i for i, w in enumerate(argv) if is_command(w, "kubectl")), None)
+        if start is None:
+            continue
+        args = argv[start + 1:]
+        if "get" not in args:
+            continue
+        secret = output = skip = False
+        for i, arg in enumerate(args):
+            if skip:
+                skip = False
+                continue
+            if arg.lower() in ("-o", "--output"):
+                nxt = args[i + 1].lower() if i + 1 < len(args) else ""
+                output = output or nxt in ("yaml", "json")
+                skip = True
+            elif KUBECTL_OUTPUT.fullmatch(arg):
+                output = True
+            elif arg in KUBECTL_VALUE_FLAGS:
+                skip = True
+            elif is_secret_resource(arg):
+                secret = True
+        if secret and output:
+            return True
+    return False
+
+
+# --- ps (argv-based) -------------------------------------------------------------
+# Options whose value is the next word (or the rest of the cluster). Union of
+# procps (Linux) and macOS ps, so `-o user` and `ps U kevin` aren't read as flags.
+PS_DASH_ARG = set("CGgOopqstUu")
+PS_BSD_ARG = set("OopqtUk")
+PS_LONG_ARG = {"--sort", "--format", "--cols", "--columns", "--width", "--lines",
+               "--rows", "--pid", "--ppid", "--sid", "--tty", "--user", "--User",
+               "--group", "--Group", "--quick-pid"}
+# Tools with their own `ps` subcommand (`docker compose ps web`).
+PS_OWNERS = {"docker", "podman", "compose", "docker-compose", "podman-compose",
+             "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus"}
+
+
+def ps_args_show_env(args) -> bool:
+    """True if ps args include BSD-style `e`/`E` or dash-style `-E`.
+
+    `-e` with a dash means "all processes" on both Linux and macOS, so `ps -ef`
+    stays allowed; without a dash (`ps e`, `ps auxe`) procps prints environments.
+    """
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg.startswith("--"):
+            skip = arg in PS_LONG_ARG
+            continue
+        if arg.startswith("-"):
+            letters, env, takes_value = arg[1:], "E", PS_DASH_ARG
+        elif arg.isalpha():
+            letters, env, takes_value = arg, "eE", PS_BSD_ARG
+        else:
+            continue
+        for j, c in enumerate(letters):
+            if c in env:
+                return True
+            if c in takes_value:
+                skip = j == len(letters) - 1  # value is the next word
+                break
+    return False
+
+
+def ps_shows_environment(argvs) -> bool:
+    return any(
+        is_command(w, "ps")
+        and (i == 0 or argv[i - 1].rsplit("/", 1)[-1] not in PS_OWNERS)
+        and ps_args_show_env(argv[i + 1:])
+        for argv in argvs
+        for i, w in enumerate(argv)
+    )
+
+
+# --- /proc/<pid>/environ (text-based) -----------------------------------------------
+# Independent linear tests instead of one `/proc/.*environ` regex, which backtracks
+# from every /proc/ on a long line. Denied when a path ends in /environ, or when the
+# command mentions /proc (literally or by a glob such as /pr[o]c) and names environ
+# outright (`cd /proc/self && cat environ`, `f=environ`) or through a glob or brace
+# pattern that expands to it (`env*`, `e?viron`, `[^x]nviron`, `env{iron,}`).
+PROC = re.compile(r"/proc(?![\w.-])")
+PATH_ENVIRON = re.compile(r"/environ\b")
+ENVIRON_WORD = re.compile(r"(?<![\w.])environ\b")  # not os.environ
+GLOB = re.compile(r"[*?\[{]")
+WORD_SEP = re.compile(r"[\s;&|()<>'\"`]+")
+ALT_WORD_SEP = re.compile(r"[\s;&<>'\"`]+")  # keeps zsh (a|b) groups whole
+# What a glob matches beyond its literal characters: a bracket class (no nested
+# '[', so each scan stops at the next one), a stray '[', '*' and '?'.
+GLOB_SYNTAX = re.compile(r"\[[!^]?\]?[^\]\[]*\]|[*?\[]")
+BRACE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+SEQUENCE = re.compile(r"\{([^{}.]*)\.\.([^{}.]*)(?:\.\.[^{}.]*)?\}")
+POSIX_CLASS = re.compile(r"\[:(\w+):\]")
+POSIX_RANGES = {"digit": "0-9", "xdigit": "0-9A-Fa-f", "upper": "A-Z",
+                "space": " ", "blank": " ", "punct": "#", "cntrl": "\x01"}
+MAX_GLOB_LEN = 256
+MAX_EXPANSIONS = 64
+MAX_PATTERNS = 256
+
+
+def _sequence(m) -> str:
+    lo, hi = m.group(1), m.group(2)
+    if len(lo) == 1 and len(hi) == 1:
+        return "[%s-%s]" % tuple(sorted((lo, hi)))
+    return "*"
+
+
+def expansions(word: str, target: str):
+    """Brace expansions of word whose literal characters all occur in target (the
+    only ones that can match it), as fnmatch patterns. None when the word is too
+    large to judge within the caps.
+
+    Also handles {a..z} sequences, [[:alpha:]] classes, [^...] negation and zsh's
+    (a|b) alternation, which fnmatch doesn't know.
+    """
+    if len(word) > MAX_GLOB_LEN and ("{" in word or "(" in word):
+        return None
+    p = SEQUENCE.sub(_sequence, word)
+    p = POSIX_CLASS.sub(lambda m: POSIX_RANGES.get(m.group(1), "a-z"), p)
+    p = p.replace("(", "{").replace("|", ",").replace(")", "}")
+    found, todo, produced = [], [p], 0
+    while todo:
+        p = todo.pop()
+        m = BRACE.search(p)
+        if m is None:
+            if set(GLOB_SYNTAX.sub("", p)) <= set(target):
+                if len(p) > MAX_GLOB_LEN:
+                    return None
+                found.append(p.replace("[^", "[!"))
+            continue
+        alts = m.group(1).split(",")
+        produced += len(alts)
+        if produced > MAX_EXPANSIONS:
+            return None
+        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in alts)
+    return found
+
+
+def glob_matches(words, target: str, oversize: bool) -> bool:
+    """True if any glob word can expand to target; `oversize` answers for words
+    past the caps."""
+    patterns = set()
+    for word in words:
+        found = expansions(word, target)
+        if found is None:
+            if oversize:
+                return True
+            continue
+        patterns.update(found)
+        if len(patterns) > MAX_PATTERNS:
+            if oversize:
+                return True
+            break
+    return any(fnmatch.fnmatchcase(target, p) for p in patterns)
+
+
+def reads_proc_environ(text: str) -> bool:
+    if PATH_ENVIRON.search(text):
+        return True
+    words = [w for w in WORD_SEP.split(text) if GLOB.search(w)]
+    words += [w for w in ALT_WORD_SEP.split(text) if "(" in w and "|" in w]
+    parts = (part for w in words for part in w.split("/") if GLOB.search(part))
+    if not PROC.search(text) and not glob_matches(parts, "proc", oversize=False):
+        return False
+    return bool(ENVIRON_WORD.search(text)) or glob_matches(
+        (w.rsplit("/", 1)[-1] for w in words), "environ", oversize=True
+    )
+
+
 KUBECTL_REASON = (
     "`kubectl get secret -o yaml/json` prints base64-encoded secret values. "
     "For existence checks use `kubectl get secret <name>` without -o; for a "
     "single field decode with `--template` or a narrow jsonpath."
 )
 
-# (matcher(text) -> truthy, deny reason)
-RULES = [
+# (matcher(text) -> bool, deny reason): run on the raw and the shell-unquoted text.
+TEXT_RULES = [
     (
         re.compile(r"\bsystemctl\s+show\b", re.I).search,
         "`systemctl show` dumps every unit property including Environment= values "
@@ -206,18 +267,13 @@ RULES = [
         "env vars. Use ps/pgrep for existence checks instead.",
     ),
     (
-        ps_shows_environment,
-        "`ps e` / `ps -E` print every process's environment, including secret env "
-        "vars. Use `ps aux`, `ps -ef` or `ps -o pid,command` instead.",
-    ),
-    (
         re.compile(r"\bansible-vault\s+view\b", re.I).search,
         "`ansible-vault view` decrypts and prints secrets to stdout. Use "
         "`ansible-vault edit` (the editor isolates value visibility) or check "
         "the encrypted ciphertext via grep without view.",
     ),
     (
-        # `kubectl get secret ... -o yaml` on one line, as in the original regex.
+        # `kubectl get secret ... -o yaml` on one line, in that order.
         head_then_tail(
             re.compile(r"\bkubectl\s+get\s+secrets?\b", re.I),
             re.compile(r"(?<!\w)(?:-o|--output)[\s=]*(?:yaml|json)\b", re.I),
@@ -225,7 +281,6 @@ RULES = [
         ),
         KUBECTL_REASON,
     ),
-    (kubectl_gets_secret_yaml, KUBECTL_REASON),
     (
         re.compile(r"\bop\s+(?:read|item\s+get)\b", re.I).search,
         "`op read` / `op item get` retrieves secret values from 1Password into the "
@@ -244,6 +299,17 @@ RULES = [
     ),
 ]
 
+# (matcher(argvs) -> bool, deny reason): run on each simple command's argv, so a
+# quoted commit message or echo string is one word, not a command.
+ARGV_RULES = [
+    (kubectl_gets_secret_yaml, KUBECTL_REASON),
+    (
+        ps_shows_environment,
+        "`ps e` / `ps -E` print every process's environment, including secret env "
+        "vars. Use `ps aux`, `ps -ef` or `ps -o pid,command` instead.",
+    ),
+]
+
 
 def main() -> None:
     # Fail open on malformed envelopes — better than spurious blocks.
@@ -259,8 +325,13 @@ def main() -> None:
     except ValueError:
         pass  # unbalanced quotes: match the raw text only
 
-    for matches, reason in RULES:
+    for matches, reason in TEXT_RULES:
         if any(matches(t) for t in texts):
+            deny(reason, PREFIX)
+
+    argvs = list(command_argvs(cmd))
+    for matches, reason in ARGV_RULES:
+        if matches(argvs):
             deny(reason, PREFIX)
     # No match — silent passthrough.
 
