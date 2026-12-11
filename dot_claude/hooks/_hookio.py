@@ -46,6 +46,21 @@ def deny(reason: str, prefix: str = None) -> None:
     sys.exit(0)
 
 
+def bash_command(payload: dict) -> str:
+    """The Bash tool's command with backslash-continued lines joined, or "".
+
+    "" covers a missing or non-object tool_input and a missing or non-string
+    command, so a filter hook can simply allow on an empty result. Joining
+    continuations keeps a flag on the next line (`git push \\<newline> --force`)
+    in the same segment as its command.
+    """
+    tool_input = payload.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(cmd, str):
+        return ""
+    return cmd.replace("\\\n", " ")
+
+
 def read_payload(on_error: str = ALLOW) -> dict:
     """Parse the hook envelope from stdin; always returns a dict (or exits).
 
