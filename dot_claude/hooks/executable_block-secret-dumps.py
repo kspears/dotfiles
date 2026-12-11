@@ -23,7 +23,7 @@ PATTERNS = [
         "or `systemctl status --no-pager -n 0` (omits Environment) instead.",
     ),
     (
-        re.compile(r"/proc/\d*/environ"),
+        re.compile(r"/proc/.*/environ"),
         "/proc/<pid>/environ contains the process's environment — including secret "
         "env vars. Use ps/pgrep for existence checks instead.",
     ),
@@ -34,7 +34,7 @@ PATTERNS = [
         "the encrypted ciphertext via grep without view.",
     ),
     (
-        re.compile(r"\bkubectl\s+get\s+secrets?\b.*(?<!\w)-o\s+(?:yaml|json)\b", re.I),
+        re.compile(r"\bkubectl\s+get\s+secrets?\b.*(?<!\w)(?:-o|--output)[\s=]*(?:yaml|json)\b", re.I),
         "`kubectl get secret -o yaml/json` prints base64-encoded secret values. "
         "For existence checks use `kubectl get secret <name>` without -o; for a "
         "single field decode with `--template` or a narrow jsonpath.",
@@ -58,7 +58,8 @@ def main() -> None:
     # Fail open on malformed envelopes — better than spurious blocks.
     env = read_payload()
 
-    cmd = (env.get("tool_input") or {}).get("command", "")
+    tool_input = env.get("tool_input")
+    cmd = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
     if not isinstance(cmd, str) or not cmd:
         allow()
 
