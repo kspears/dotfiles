@@ -66,3 +66,9 @@
 
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the
   agent-native store named in the shared rules.
+{{ if ne .machine "work" -}}
+- When the `rules-hygiene.sh` SessionStart hook reports that `MEMORY.md` is over its threshold
+  (120 lines or 15 KB, about 60% of the 200-line / 25 KB load cap), run the `consolidate-memory`
+  skill once the user's first request is done, without asking. Report what it merged or pruned in
+  one line.
+{{ end -}}
