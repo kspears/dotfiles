@@ -41,7 +41,7 @@ hooks = {
 }
 
 {{ if ne .machine "work" -}}
-hooks["SessionStart"] = [{"matcher": "", "hooks": [command("rules-hygiene.sh")]}]
+hooks["SessionStart"] = [{"matcher": "startup", "hooks": [command("rules-hygiene.sh")]}]
 hooks["PreToolUse"].append({"matcher": "ExitPlanMode", "hooks": [command("plan-review-gate.py")]})
 {{ end -}}
 
