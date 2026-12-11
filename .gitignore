@@ -7,3 +7,6 @@ secrets.zsh
 .viminfo
 __pycache__/
 *.pyc
+
+# CI render output
+build/
