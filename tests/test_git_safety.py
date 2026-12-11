@@ -222,6 +222,49 @@ class ForcePushTest(GitSafetyTestCase):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
 
+    def test_alias_calls_and_nested_shells_are_denied(self):
+        for command in (
+            # Aliases are expanded with their call arguments.
+            "git -c alias.p=push p --force origin main",
+            "git -c alias.p=push -c alias.pf='p --force' pf origin main",
+            "git -c alias.p='!git push' p -f origin main",
+            "git config alias.pf '!sh -c \"git push -f\"'",
+            # A push run by another shell, eval, ssh or a substitution.
+            "sh -c 'git push -f'",
+            "bash -lc 'cd /tmp; git push --force'",
+            "eval 'git push -f origin main'",
+            "echo $(git push -f)",
+            "ssh host 'cd repo && git push --force'",
+            "git send-pack --force ../remote.git main",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+
+    def test_stored_forcing_config_is_denied_at_push_time(self):
+        git(self.feature, "config", "alias.p", "push")
+        self.assertDenied("git p --force origin main", mentions="force-push")
+        self.assertAllowed("git p origin main")
+
+        git(self.feature, "config", "remote.backup.mirror", "true")
+        self.assertAllowed("git push origin main")
+        self.assertDenied("git push backup", mentions="remote.backup.mirror")
+        self.assertDenied("git push", mentions="remote.backup.mirror")
+        git(self.feature, "config", "--unset", "remote.backup.mirror")
+
+        with open(os.path.join(self.feature, ".git", "config"), "a") as fh:
+            fh.write('[remote "bare"]\n\tmirror\n')
+        self.assertDenied("git push bare", mentions="remote.bare.mirror")
+
+        cfg = os.path.join(self.tmp, "forcing.cfg")
+        write(self.tmp, "forcing.cfg", '[remote "origin"]\n\tpush = +refs/heads/main:refs/heads/main\n')
+        self.assertDenied(f"git -c include.path={cfg} push origin main", mentions="force-push")
+        self.assertDenied(f"GIT_CONFIG_GLOBAL={cfg} git push origin main", mentions="force-push")
+        self.assertAllowed("git push origin main")
+
+        git(self.feature, "config", "remote.origin.push", "+refs/heads/main:refs/heads/main")
+        self.assertDenied("git push origin main", mentions="remote.origin.push")
+        self.assertDenied("git push --repo=origin", mentions="remote.origin.push")
+
     def test_normal_push_is_allowed(self):
         for command in ("git push", "git push origin main", "git push -u origin feat/x",
                         "git push --tags", "git push origin HEAD:refs/heads/feat/x",
@@ -249,6 +292,10 @@ class ForcePushTest(GitSafetyTestCase):
             "git remote add origin git@github.com:x/y.git",
             "git remote add --mirror=fetch backup ../backup.git",
             "git remote -v",
+            "git -c alias.p=push p origin main",
+            "echo 'run git push -f yourself'",
+            "git commit -m 'document why git push --force is blocked'",
+            "bash -c 'git push origin main'",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

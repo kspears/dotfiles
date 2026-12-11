@@ -19,6 +19,7 @@ proceeds. That is deliberate: a broken install should be noisy but not blocking.
 """
 import json
 import re
+import shlex
 import sys
 
 # read_payload() on_error modes.
@@ -65,6 +66,42 @@ def bash_command(payload: dict) -> str:
     if not isinstance(cmd, str):
         return ""
     return _CONTINUATION.sub(r"\1 ", cmd)
+
+
+# Characters that end a simple command: ; & | ( ) < > ` and newline.
+_PUNCT = ";&|()<>`\n"
+# Commands whose quoted arguments are themselves shell commands.
+_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch"}
+
+
+def command_argvs(cmd: str):
+    """Yield the argv of each simple command in cmd, with quoting resolved.
+
+    Quote-aware, so `git commit -m "fix; ps e"` is one command whose message is
+    one word. A quoted argument of sh -c, eval, ssh and the like is split and
+    yielded too, so `bash -c 'git push -f'` is seen as the push it runs. With
+    unbalanced quotes, falls back to splitting on whitespace and punctuation.
+    """
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=_PUNCT)
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    try:
+        tokens = list(lex)
+    except ValueError:
+        tokens = re.findall(r"[^\s;&|()<>`]+|\n", cmd)
+    argv = []
+    for tok in tokens + ["\n"]:
+        if tok and not set(tok) <= set(_PUNCT):
+            argv.append(tok)
+            continue
+        if not argv:
+            continue
+        yield argv
+        if any(a.lstrip("\\").rsplit("/", 1)[-1] in _RUNNERS for a in argv):
+            for arg in argv:
+                if any(c.isspace() for c in arg):
+                    yield from command_argvs(arg)
+        argv = []
 
 
 def read_payload(on_error: str = ALLOW) -> dict:
