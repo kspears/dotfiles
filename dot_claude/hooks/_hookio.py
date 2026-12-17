@@ -173,13 +173,11 @@ def quoted_substitutions(cmd: str):
             heredocs.append(m["sq"] or m["dq"] or m["word"])
 
 
-def command_argvs(cmd: str, fallback: bool = True, substitutions: bool = True):
-    """Yield the argv of each simple command in cmd, with quoting resolved, then (if
-    `substitutions`) those of the substitutions inside its double quotes. A
-    substitution that can't be parsed is skipped when `fallback` is False."""
+def command_argvs(cmd: str, fallback: bool = True):
+    """Yield the argv of each simple command in cmd, with quoting resolved, then those
+    of the substitutions inside its double quotes. A substitution that can't be parsed
+    is skipped when `fallback` is False."""
     yield from _plain_argvs(cmd, fallback)
-    if not substitutions:
-        return
     for inner in quoted_substitutions(cmd):
         try:
             yield from _plain_argvs(inner, fallback)

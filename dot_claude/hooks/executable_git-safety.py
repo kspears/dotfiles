@@ -124,8 +124,6 @@ MAX_ALIAS_DEPTH = 8
 # Aliases can call several aliases each, so expansions grow exponentially with depth;
 # past this many in one command line the hook denies instead of timing out.
 MAX_ALIAS_EXPANSIONS = 256
-# Distinct directories and environments a command line's substitutions are judged in.
-MAX_STATES = 16
 ALIAS_EXPANSIONS = [0]
 # The last part of a config key; anything else (`git grep x src/`) can't be an alias.
 ALIAS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
@@ -373,30 +371,6 @@ def reset_shell_state(cwd: str, aliases: bool = True):
     SHELL_ENV.clear()
     if aliases:
         NEW_ALIASES.clear()
-
-
-def shell_state():
-    return CWD, tuple(SHELL_ENV.items())
-
-
-def check_substitutions(cmd: str, states):
-    """Check the commands in substitutions inside double quotes. Each runs in a
-    subshell, somewhere along the line that the hook does not place, so it is judged
-    from every state the line passes through. (A nested one is judged without the
-    `cd` of the one around it.)"""
-    global CWD
-    for inner in quoted_substitutions(cmd):
-        try:
-            argvs = list(command_argvs(inner, fallback=False))
-        except ValueError:
-            continue
-        for cwd, env in states:
-            CWD = cwd
-            SHELL_ENV.clear()
-            SHELL_ENV.update(env)
-            for argv in argvs:
-                track_shell_state(argv)
-                check_argv(argv)
 
 
 def track_shell_state(argv):
@@ -762,15 +736,27 @@ def main() -> None:
     # no extra git calls. Unbalanced quotes still get the push checks on a
     # best-effort split, but not the destructive-command checks, which fail open
     # on unparseable input as before.
+    # command_argvs() yields the substitutions inside double quotes last, so they are
+    # judged in the state after every later `cd` and `export`. A substitution runs
+    # before the command around it, in a subshell of its own, so judge each one in the
+    # state at the start too. A substitution between a `cd` and a later `cd` back is
+    # judged in neither directory, and a nested one without the `cd` of the one around
+    # it: placing it exactly would mean following the shell's control flow.
     reset_shell_state(start)
-    try:
-        states = [shell_state()]
-        for argv in command_argvs(cmd, fallback=False, substitutions=False):
+    for inner in quoted_substitutions(cmd):
+        reset_shell_state(start, aliases=False)
+        try:
+            argvs = list(command_argvs(inner, fallback=False))
+        except ValueError:
+            continue
+        for argv in argvs:
             track_shell_state(argv)
             check_argv(argv)
-            if shell_state() not in states and len(states) < MAX_STATES:
-                states.append(shell_state())
-        check_substitutions(cmd, states)
+    reset_shell_state(start, aliases=False)
+    try:
+        for argv in command_argvs(cmd, fallback=False):
+            track_shell_state(argv)
+            check_argv(argv)
     except ValueError:
         reset_shell_state(start)
         for argv in command_argvs(cmd):

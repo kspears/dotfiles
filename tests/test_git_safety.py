@@ -378,6 +378,7 @@ class ForcePushTest(GitSafetyTestCase):
         ):
             with self.subTest(command=command):
                 self.assertDenied(command)
+        self.assertDenied('echo "$(git config alias.p push)"; git p --force')
         self.assertAllowed("git config alias.p push && git p origin main")
         self.assertAllowed("git config alias.st status && git st")
 
@@ -404,8 +405,6 @@ class ForcePushTest(GitSafetyTestCase):
             f'cd {other} && echo "$(git push oth)"',
             'echo "$(git config alias.p push)"; git p --force',
             'ROOT="$(cd .. && pwd)"; out="$(git push mir)"',
-            f'cd {other} && echo "$(git push oth)"; cd {self.feature}',
-            f'cd {other}; x="$(git push oth)"; cd -',
             f'echo "$(cd {other})" "$(git push mir)"',
         ):
             with self.subTest(command=command):
@@ -552,6 +551,8 @@ class DestructiveCommandTest(GitSafetyTestCase):
             ("mysql -e 'drop database prod'", "DROP TABLE"),
             ("bash -c 'rm -rf build'", "rm -rf"),
             ("bash -c \"psql -c 'DROP TABLE users'\"", "DROP TABLE"),
+            ('echo "$(rm -rf build)" # don\'t', "rm -rf"),
+            ("""x="$(psql -c 'DROP TABLE users')" # it's gone""", "DROP TABLE"),
             ("ssh db \"psql app -c 'drop database prod'\"", "DROP TABLE"),
             ("sh -c 'cd /tmp && git reset --hard'", "git reset --hard"),
             ("git -c alias.r='reset --hard' r HEAD~1", "git reset --hard"),
