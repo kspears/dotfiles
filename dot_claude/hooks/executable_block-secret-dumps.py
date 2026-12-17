@@ -8,7 +8,7 @@ the tool call proceeds.
 
 Scope: this is a seatbelt against accidental or careless dumps, not a sandbox.
 It matches the plain, literal forms of each command. Spellings built to evade it
-(globs or variables standing in for a name, `$(printf ...)`, another language's
+(globs, braces or variables standing in for a name, `$(printf ...)`, another language's
 runtime) are out of scope: catching them by reading the command as text does not
 converge, and blocking every glob broke ordinary commands such as `ls *`. Output
 that does reach the transcript still passes through redact-secrets.py.
