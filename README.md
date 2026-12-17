@@ -20,7 +20,7 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply kevin
 
 ## Machine types
 
-Chezmoi prompts for a machine type (`home`, `work`, `consulting`) on first init. Templates use this to conditionally include machine-specific config (e.g. Brewfile extras). `~/.zshrc` is a plain file: it sources `~/.zsh/machine.zsh`, which sets `DOTFILES_PROFILE`, and branches on that at startup. The variable is not exported, so scripts and other templates should keep using chezmoi's `.machine`.
+Chezmoi prompts for a machine type (`home` or `work`) on first init. Templates use this to conditionally include machine-specific config (e.g. Brewfile extras). `~/.zshrc` is a plain file: it sources `~/.zsh/machine.zsh`, which sets `DOTFILES_PROFILE`, and branches on that at startup. The variable is not exported, so scripts and other templates should keep using chezmoi's `.machine`.
 
 ## AI behavior profiles
 
@@ -29,9 +29,11 @@ Chezmoi selects a small instruction layer from the `machine` value:
 | Profile | Behavior |
 |---|---|
 | `work` | Shared rules plus ticket branches, MR preparation, Quanata infrastructure rules, and work tooling guidance |
-| `home` / `consulting` | Shared rules plus a lightweight GitHub-oriented workflow |
+| `home` | Shared rules plus a GitHub workflow with criteria, sized reviews, and evidence (`skills/review-loop`) |
 
-Shared Claude and Codex instructions are rendered from `.chezmoitemplates/ai/`.
+Shared Claude and Codex instructions are rendered from `.chezmoitemplates/ai/`. `~/AGENTS.md`
+is the main file: `~/.claude/CLAUDE.md` imports it and adds only Claude-specific rules, so Claude
+loads it once. Codex cannot import files, so `~/.codex/AGENTS.md` is rendered from the same templates.
 Cursor keeps separate `.mdc` files because it supports scoped rules.
 
 ## AI skill catalogs
@@ -39,7 +41,7 @@ Cursor keeps separate `.mdc` files because it supports scoped rules.
 Home and work skills are separate catalogs, and nothing is shared between them.
 If both environments need a skill, keep an explicit copy in each.
 
-Home and consulting machines use `skills/` in this repository. Chezmoi symlinks
+Home machines use `skills/` in this repository. Chezmoi symlinks
 each skill into `~/.claude/skills/` and `~/.codex/skills/`, so `chezmoi apply` is
 the whole install step and `chezmoi update` is the whole update step. Adding a
 skill means adding its directory plus a `symlink_<name>.tmpl` under
@@ -69,8 +71,8 @@ chezmoi update
 just check
 ```
 
-This is the same gate CI runs on every pull request. It renders the `home`, `work`
-and `consulting` profiles into `build/render/` with a throwaway chezmoi config and
+This is the same gate CI runs on every pull request. It renders the `home` and
+`work` profiles into `build/render/` with a throwaway chezmoi config and
 a temporary `HOME` (`run_` scripts are not executed, and your real home directory
 is never touched), then:
 

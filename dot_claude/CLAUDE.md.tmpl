@@ -1,13 +1,21 @@
 # Global Claude Rules
 
-{{ template "ai/profile.md" . }}
+@~/AGENTS.md
 
 ## Claude Code
 
 ### Model and subagent strategy
 
-- Run review subagents (plan, spec and blind code reviews, `/simplify` reviewers) on Opus or
-  stronger, and pass `model` explicitly: subagents inherit the root model.
+- Run review subagents (plan, spec and blind code reviews) on Opus, even when the session runs
+  on a stronger model such as Fable, and pass `model: "opus"` explicitly. A skill such as
+  `/simplify` or `/code-review` starts its own agents, which may run on the session's model; when
+  the session is above Opus, run it inside an Opus subagent instead of in the session.
+- Run a subagent on a model above Opus only when the user asks for it. Always pass `model`. One
+  started without it gets Opus from `CLAUDE_CODE_SUBAGENT_MODEL` unless its definition names a
+  model. The built-in Plan agent ignores that default and takes the session's model unless
+  `model` is passed.
+- A fork always runs on the session's model. When the session is on a model above Opus, start a
+  fresh subagent with a named model instead of forking.
 - Use Haiku subagents for trivial lookups and mechanical, low-risk tasks.
 - Delegate well-specified implementation that requires moderate judgment to Sonnet subagents,
   including file edits, builds, tests, and applying established patterns across files.
@@ -20,21 +28,17 @@
 - Log every plan created or completed in the project's `MEMORY.md` under a **Saved Plans** table
   with the filename, feature name, and status (`Ready to implement` / `In progress` / `Done`).
   Memory consolidation may drop `Done` rows; the plan files stay in `~/.claude/plans/`.
-- Before calling `ExitPlanMode`, have a no-context Plan subagent review the plan standalone: give
-  it enough background to review without the conversation, point it at the plan file and any
-  reference files, and ask for a findings report rather than edits. Apply what is valid before
-  exiting plan mode.
+- Before calling `ExitPlanMode`, have a no-context Plan subagent with `model: "opus"` review the
+  plan standalone: give it enough background to review without the conversation, point it at the
+  plan file and any reference files, and ask for a findings report rather than edits. Apply what
+  is valid before exiting plan mode.
 {{ if ne .machine "work" -}}
-- On home and consulting machines, add the literal marker line `<!-- plan-reviewed -->` after the
+- Add the literal marker line `<!-- plan-reviewed -->` after the
   review. The `plan-review-gate.py` hook blocks `ExitPlanMode` until that marker is present.
 {{ end }}
-
+{{ if eq .machine "work" -}}
 ### Blind review after implementation
 
-{{ if ne .machine "work" -}}
-- This section applies at the Full review level only (Git Workflow). Light goes straight to its
-  pass; Skip has none.
-{{ end -}}
 - Once implementation is complete and committed, and before running `/simplify` or `/code-review`,
   spawn a blind subagent with no conversation context. Its prompt carries the plan file path, the
   diff of the changes, and the goal — nothing from the current conversation.
@@ -57,12 +61,12 @@
   recommendation, checked against the code before it is written. More than three means the PR is
   too big or the plan missed something; say that instead of padding the list. With nothing to
   escalate, the section reads `Nothing. Safe to review at skim depth.`, so an empty section is a
-  decision, not an omission.{{ if ne .machine "work" }} Every PR has the section, whatever its
-  review level, and a level that a reviewer later judges too low is an escalation.{{ end }}
+  decision, not an omission.
 - A diff that touches sign-in, permissions, secrets, cryptography, deletion of user data, or
   untrusted input that reaches a model gets at least one item naming that area and what to look
   at, even when every reviewer passed it.
 
+{{ end -}}
 ### Memory
 
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the

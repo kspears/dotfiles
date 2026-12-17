@@ -6,7 +6,7 @@
 # value cannot stand in for a missing file.
 unset DOTFILES_PROFILE
 [[ -r ~/.zsh/machine.zsh ]] && source ~/.zsh/machine.zsh
-[[ $DOTFILES_PROFILE == (home|work|consulting) ]] ||
+[[ $DOTFILES_PROFILE == (home|work) ]] ||
   print -u2 "zshrc: DOTFILES_PROFILE='$DOTFILES_PROFILE' is missing or invalid; run 'chezmoi apply', or 'chezmoi init' to re-pick the machine type. Machine-specific setup skipped."
 
 fpath=($HOME/zsh_plugins $fpath)
