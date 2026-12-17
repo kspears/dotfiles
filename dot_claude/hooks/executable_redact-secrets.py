@@ -5,12 +5,22 @@ Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
 matched, returns the redacted response as `hookSpecificOutput.updatedToolOutput`
 (Claude Code 2.1.121 or later), which Claude gets instead of the original. The
-response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage):
-the docs warn that a replacement in another shape can let the original through.
+response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage, and
+the rest): the docs warn that a replacement in another shape can let the original
+through.
 
-What this does not cover: the command has already run, so the user's terminal and
-telemetry still hold the original; a command moved to the background reaches this
-hook with no output; and Monitor's output does not pass through a Bash hook.
+Output too large to show inline is saved to a tool-results file before this hook
+runs, and Claude is given its path. That file is redacted in place too.
+
+What this does not cover:
+- A command that fails (most non-zero exits) runs PostToolUseFailure, not
+  PostToolUse, and that event cannot replace what Claude sees: its output reaches
+  Claude unredacted.
+- The command has already run, so the user's terminal and telemetry hold the
+  original; a command moved to the background reaches this hook with no output;
+  and Monitor's output does not pass through a Bash hook.
+- Every match runs in linear time, because a hook that times out lets the output
+  through: keep it that way when adding a pattern.
 
 Scope: like the secret-dump filter, this catches plain, literal forms of a secret,
 not every way of spelling one.
@@ -27,24 +37,29 @@ from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 
-# A value that refers to a secret instead of holding one: a call or subscript
-# (`PUSH_KEY = re.compile(...)`, `API_KEY = os.environ["X"]`, `TOKEN=$(cat f)`), a
-# shell variable (`$TOKEN`, `${TOKEN}`), or a <placeholder>.
-REFERENCE = r"(?![\w.$]*[(\[]|\$\{?\w+\}?(?![^\s\"',@])|<[^\s<>]*>)"
-
 # NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`
 # may have spaces or tabs around it, as in an INI file such as ~/.aws/credentials,
 # but not a line break, and is not `==`.
 ENV_ASSIGN = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)|PGPASSWORD)"
-    r"([ \t]*=(?!=)[ \t]*)" + REFERENCE + r"([^\s\"',]+)",
+    r"([ \t]*=(?!=)[ \t]*)([^\s\"',]+)",
     re.I,
 )
 
-# The password in a URL's user info: the part after `user:` and before `@host`.
+# The password in a URL's user info: what follows `user:`, up to the last `@` before
+# the host. The scheme is capped in length so a long run of `a.a.a.` stays linear.
 URL_PASSWORD = re.compile(
-    r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']+:)" + REFERENCE + r"([^\s/@\"']+)(@)", re.I
+    r"\b([a-z][a-z0-9+.-]{0,31}://[^\s:/@\"']+:)([^\s/\"']+)(@)", re.I
 )
+
+# A whole value that refers to a secret instead of holding one: a shell substitution
+# or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
+# an upper-case name counts unbraced, so a literal such as `$k9fake` is redacted.
+REFERENCE = re.compile(r"\$\(.*|\$[A-Z_][A-Z0-9_]*|\$\{\w+\}|<[^\s<>]*>")
+# Code, when the `=` has spaces around it: a call or subscript such as
+# `PUSH_KEY = re.compile(...)` or `API_KEY = os.environ["X"]`. Without the spaces it
+# is read as a literal, since a generated password can hold `(` or `[`.
+CODE = re.compile(r"[\w.]*[(\[]")
 
 # Known opaque secret shapes — match-and-replace the full token.
 SHAPE_PATTERNS = [
@@ -80,15 +95,32 @@ def redact_text(text: str) -> tuple[str, bool]:
     """Return (text, changed). Replace matches with REDACTED."""
     if not isinstance(text, str) or not text:
         return text, False
-    text, n_env = ENV_ASSIGN.subn(rf"\1\2{REDACTED}", text)
-    text, n_url = URL_PASSWORD.subn(rf"\1{REDACTED}\3", text)
-    text, n_pem = redact_pem(text)
-    changed = bool(n_env or n_url or n_pem)
+    count = 0
 
+    def assignment(m: re.Match) -> str:
+        nonlocal count
+        name, eq, value = m.groups()
+        if REFERENCE.fullmatch(value) or (eq != "=" and CODE.match(value)):
+            return m.group(0)
+        count += 1
+        return f"{name}{eq}{REDACTED}"
+
+    def url(m: re.Match) -> str:
+        nonlocal count
+        if REFERENCE.fullmatch(m.group(2)):
+            return m.group(0)
+        count += 1
+        return f"{m.group(1)}{REDACTED}@"
+
+    # Key blocks first: a key stored as the value of a NAME= assignment would
+    # otherwise lose only its first word to the assignment rule.
+    text, count = redact_pem(text)
+    text = ENV_ASSIGN.sub(assignment, text)
+    text = URL_PASSWORD.sub(url, text)
     for pat in SHAPE_PATTERNS:
         text, n = pat.subn(REDACTED, text)
-        changed = changed or bool(n)
-    return text, changed
+        count += n
+    return text, count > 0
 
 
 def walk_redact(node):
@@ -112,6 +144,33 @@ def walk_redact(node):
     return node, False
 
 
+def redact_saved_output(resp) -> None:
+    """Redact the tool-results file a large output was saved to, in place.
+
+    Only a file directly in a `tool-results` folder under the Claude config folder is
+    touched, so a path in a forged response can't make this rewrite anything else.
+    """
+    path = resp.get("persistedOutputPath") if isinstance(resp, dict) else None
+    if not isinstance(path, str) or not path:
+        return
+    real = os.path.realpath(os.path.expanduser(path))
+    root = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+    if (not real.startswith(root + os.sep) or not os.path.isfile(real)
+            or os.path.basename(os.path.dirname(real)) != "tool-results"):
+        return
+    try:
+        with open(real, encoding="utf-8", errors="surrogateescape") as f:
+            text, changed = redact_text(f.read())
+        if not changed:
+            return
+        tmp = real + ".redacting"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+        os.replace(tmp, real)
+    except OSError:
+        return  # fail open: the inline output is still redacted below
+
+
 def main() -> None:
     env = read_payload()  # fail open on a malformed envelope
 
@@ -119,6 +178,7 @@ def main() -> None:
     if resp is None:
         allow()
 
+    redact_saved_output(resp)
     resp, changed = walk_redact(resp)
     if not changed:
         allow()

@@ -130,21 +130,26 @@ def kubectl_gets_secret_yaml(argvs) -> bool:
 PS_DASH_ARG = set("CGgOopqstUu")
 # Of those, the ones that are plain flags on macOS: read as a flag when more letters
 # follow in the same word, so macOS `ps -CE` is caught and `ps -C sleep` is not.
-PS_DASH_MACOS_FLAG = set("Cg")
+PS_DASH_MACOS_FLAG = set("C")
 PS_BSD_ARG = set("OopqtUk")
 PS_LONG_ARG = {"--sort", "--format", "--cols", "--columns", "--width", "--lines",
                "--rows", "--pid", "--ppid", "--sid", "--tty", "--user", "--User",
                "--group", "--Group", "--quick-pid"}
 # Tools with their own `ps` subcommand (`docker compose ps web`).
 PS_OWNERS = {"docker", "podman", "compose", "docker-compose", "podman-compose",
-             "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus", "kubectl"}
-# Options of the container tools and their `exec` subcommands whose value is the
-# next word (`docker -c ctx compose -f x.yml exec -u root web`, `kubectl -n ns exec`).
-EXEC_VALUE_FLAGS = {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir",
-                    "--detach-keys", "--index", "-c", "--container", "--context", "-n",
-                    "--namespace", "-f", "--file", "--filename", "--kubeconfig", "-H",
-                    "--host", "--config", "-p", "--project-name", "--profile",
-                    "--project-directory", "--pod-running-timeout"}
+             "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus"}
+# Tools whose `exec` runs a command in a container (`docker exec web ps e`).
+EXEC_TOOLS = {"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl"}
+# Options of those tools and their `exec` subcommands whose value is the next word
+# (`docker -c ctx compose -f x.yml exec -u root web`, `kubectl --cluster c exec`).
+EXEC_VALUE_FLAGS = KUBECTL_VALUE_FLAGS | {
+    "-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys",
+    "--index", "--file", "-H", "--host", "--config", "-p", "--project-name", "--profile",
+    "--project-directory", "--pod-running-timeout", "-l", "--log-level", "--tlscacert",
+    "--tlscert", "--tlskey", "--ansi", "--connection", "--url", "--identity",
+}
+# Short options among those, which end a cluster such as `-itu root`.
+EXEC_SHORT_VALUE = {f[1] for f in EXEC_VALUE_FLAGS if len(f) == 2}
 
 
 def ps_args_show_env(args) -> bool:
@@ -186,7 +191,8 @@ def skip_options(args):
         if skip:
             skip = False
         elif arg.startswith("-"):
-            skip = arg in EXEC_VALUE_FLAGS
+            skip = arg in EXEC_VALUE_FLAGS or (
+                not arg.startswith("--") and arg[-1] in EXEC_SHORT_VALUE)
         else:
             return args[i:]
     return []
@@ -194,9 +200,10 @@ def skip_options(args):
 
 def exec_shows_environment(tool: str, args) -> bool:
     """`docker exec web ps eww` and the like: args are the words after the tool. The
-    command is what follows the container, or with kubectl, what follows `--`."""
+    command is what follows the container, or with kubectl, what follows `--`. It is
+    checked like any other command, so `docker exec web sudo ps e` is caught too."""
     args = skip_options(args)
-    if args[:1] == ["compose"]:
+    if args[:1] in (["compose"], ["container"]):
         args = skip_options(args[1:])
     if args[:1] != ["exec"]:
         return False
@@ -204,8 +211,10 @@ def exec_shows_environment(tool: str, args) -> bool:
         command = args[args.index("--") + 1:]
     else:
         command = skip_options(args[1:])[1:]  # past the options and the container
+        if tool == "kubectl":
+            command = skip_options(command)  # `kubectl exec pod -c app ps e`
         command = command[1:] if command[:1] == ["--"] else command
-    return bool(command) and is_command(command[0], "ps") and ps_args_show_env(command[1:])
+    return bool(command) and ps_shows_environment([command])
 
 
 def ps_shows_environment(argvs) -> bool:
@@ -219,9 +228,10 @@ def ps_shows_environment(argvs) -> bool:
         wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
         for i in range(lead, len(argv)):
             tool = command_name(argv[i])
+            if (tool in EXEC_TOOLS and (i == lead or wrapped)
+                    and exec_shows_environment(tool, argv[i + 1:])):
+                return True
             if tool in PS_OWNERS:
-                if (i == lead or wrapped) and exec_shows_environment(tool, argv[i + 1:]):
-                    return True
                 break
             if (is_command(argv[i], "ps") and (i == lead or wrapped)
                     and ps_args_show_env(argv[i + 1:])):

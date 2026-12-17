@@ -5,6 +5,7 @@ file never contains a string a secret scanner, or the hook itself, would flag.
 """
 import json
 import os
+import tempfile
 import time
 import unittest
 
@@ -92,6 +93,11 @@ class RedactSecretsTest(unittest.TestCase):
             ("export PGPASSWORD=", "pgfake", ""),
             ("PGPASSWORD=", "pgfake", " psql -h db"),
             ("APP_SECRET=", "$ecret-but-literal", ""),
+            # Literals that look a little like references or code.
+            ("DB_PASSWORD=", "$k9fakeval", ""),
+            ("DB_PASSWORD=", "Xk9(Zq9fake", ""),
+            ("DB_PASSWORD=", "ab[Zq9fake", ""),
+            ("API_KEY=", "<x>Zq9fake", ""),
         ):
             line = prefix + value + suffix
             name = prefix.split("=")[0].split()[-1]
@@ -104,10 +110,62 @@ class RedactSecretsTest(unittest.TestCase):
             ("postgres://app:" + "pgfake" + "@db.internal:5432/app", "pgfake"),
             ("DATABASE_URL=mysql://root:" + "s3cr3t" + "@localhost/db", "s3cr3t"),
             ("https://x-access-token:" + "tokfake" + "@github.com/o/r.git", "tokfake"),
+            ("postgres://u:" + "ab@cdfake" + "@db/app", "ab@cdfake"),
         ):
             with self.subTest(url=url):
                 new = self.assertRedacted(bash_response(url), password)
                 self.assertEqual(new["stdout"], url.replace(password, REDACTED))
+
+    def test_a_key_stored_as_a_value_is_replaced_whole(self):
+        for sep in ("\n", "\\n"):  # real line breaks, and .env's literal \n
+            with self.subTest(sep=sep):
+                line = "JWT_PRIVATE_KEY=" + PEM.replace("\n", sep)
+                new = self.assertRedacted(bash_response(line), "ZmFrZS1rZXktbWF0ZXJpYWw=")
+                self.assertEqual(new["stdout"], "JWT_PRIVATE_KEY=" + REDACTED)
+
+    def test_long_runs_finish_quickly(self):
+        # Each pattern must stay linear: a hook that times out lets the output through.
+        for label, text in (("dotted", "a." * 200000), ("kebab", "ab-" * 150000),
+                            ("schemes", "a://b:" * 80000), ("names", "A_KEY " * 80000),
+                            ("equals", "=" * 400000)):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, post(bash_response(text + " AWS " + AWS_KEY)))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertNotIn(AWS_KEY, res.stdout)
+
+    def test_the_saved_copy_of_a_large_output_is_redacted(self):
+        with tempfile.TemporaryDirectory() as config:
+            folder = os.path.join(config, "projects", "p", "s", "tool-results")
+            os.makedirs(folder)
+            saved = os.path.join(folder, "out.txt")
+            with open(saved, "w") as f:
+                f.write("head\n" + "filler\n" * 5000 + "tail " + AWS_KEY + "\n")
+            response = {**bash_response("head\nfiller\n"), "persistedOutputPath": saved,
+                        "persistedOutputSize": "1"}
+            res = run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+            self.assertTrue(res.allowed, res.stdout)  # the preview itself was clean
+            with open(saved) as f:
+                text = f.read()
+            self.assertNotIn(AWS_KEY, text)
+            self.assertTrue(text.endswith("tail " + REDACTED + "\n"))
+            self.assertEqual(os.listdir(folder), ["out.txt"])
+
+    def test_only_saved_outputs_are_rewritten(self):
+        with tempfile.TemporaryDirectory() as config, tempfile.TemporaryDirectory() as other:
+            outside = os.path.join(other, "tool-results")
+            os.makedirs(outside)
+            inside_wrong = os.path.join(config, "notes")
+            os.makedirs(inside_wrong)
+            for folder in (outside, inside_wrong):
+                path = os.path.join(folder, "x.txt")
+                with open(path, "w") as f:
+                    f.write(AWS_KEY)
+                response = {**bash_response("clean"), "persistedOutputPath": path}
+                with self.subTest(folder=folder):
+                    run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+                    with open(path) as f:
+                        self.assertEqual(f.read(), AWS_KEY)
 
     def test_the_bash_output_shape_is_kept(self):
         new = self.replacement(bash_response("a " + AWS_KEY, "b " + GITHUB_PAT))
@@ -138,6 +196,7 @@ class RedactSecretsTest(unittest.TestCase):
             {"stdout": "AWS_SECRET=<your-secret-here>"},
             {"stdout": "git clone https://x-access-token:$GH_TOKEN@github.com/o/r"},
             {"stdout": "postgres://app:${PGPASS}@db/app"},
+            {"stdout": "DB_PASSWORD = settings.get(\"db\")\nAPI_KEY = keys[0]"},
             {"stdout": "https://user@github.com/o/r.git and http://host:8080/path"},
             "AKIA too short",
             [],

@@ -71,10 +71,9 @@ DENIED = [
     ("ps >/tmp/o e", "`ps e`"),
     ("echo https://x/#a; ps eww", "`ps e`"),
     ("watch -n 5 ps e", "`ps e`"),
-    # macOS: -C and -g are flags there, so -E after them still prints environments.
+    # macOS: -C is a flag there, so -E after it still prints environments.
     ("ps -CE", "`ps e`"),
-    ("ps -gE", "`ps e`"),
-    ("ps -CgE", "`ps e`"),
+    ("ps -CaE", "`ps e`"),
     # ps run inside a container.
     ("docker exec web ps eww", "`ps e`"),
     ("docker exec -it web ps e", "`ps e`"),
@@ -87,6 +86,17 @@ DENIED = [
     ("kubectl exec pod -- ps eww", "`ps e`"),
     ("kubectl exec -it pod -c app -- ps eww", "`ps e`"),
     ("kubectl -n prod exec pod -- ps e", "`ps e`"),
+    ("docker container exec web ps eww", "`ps e`"),
+    ("podman container exec web ps e", "`ps e`"),
+    ("docker exec -itu root web ps e", "`ps e`"),
+    ("docker exec web sudo ps eww", "`ps e`"),
+    ("docker -l debug exec web ps e", "`ps e`"),
+    ("docker compose --ansi never exec web ps e", "`ps e`"),
+    ("kubectl --cluster prod exec pod -- ps eww", "`ps e`"),
+    ("kubectl exec pod -c app ps e", "`ps e`"),
+    # kubectl's other subcommands don't hide a wrapped ps.
+    ("sudo kubectl debug pod -it --image=busybox -- ps e", "`ps e`"),
+    ("ssh host kubectl run t --rm -it --image=busybox -- ps e", "`ps e`"),
     ("kubectl get -n x secret 2>/dev/null -o yaml", "kubectl get secret"),
     ('echo "$(ps eww)"', "`ps e`"),
     ('OUT="`ps auxe`"', "`ps e`"),
@@ -183,6 +193,7 @@ ALLOWED = [
     "ps -C sleep",
     "ps -Csleep",
     "ps -g staff",
+    "ps -gE",
     "ps -Ce",
     "docker exec web ps aux",
     "docker exec web grep ps e",
