@@ -28,14 +28,31 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, bash_command, command_argvs, command_name, read_payload  # noqa: E402
+from _hookio import (  # noqa: E402
+    allow, bash_command, command_argvs, command_name, quoted_substitutions, read_payload,
+)
 from _hookio import deny as _deny  # noqa: E402
 
 GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
 # Shell state while walking one command line: the working directory (from the
-# envelope, then each `cd`) and variables set with `export`.
+# envelope, then each `cd`), variables set with `export`, and aliases set with
+# `git config`.
 CWD = "."
 SHELL_ENV = {}
+NEW_ALIASES = {}
+
+# The only variables the hook's own git calls take from the command it is judging:
+# those that decide which config git reads. Any other could make git run something
+# before the command is approved (PATH, GIT_EXEC_PATH, DYLD_INSERT_LIBRARIES) or
+# write a file (GIT_TRACE). GIT_CONFIG is left out because only `git config` obeys
+# it, so it would hide config that the push itself reads.
+CONFIG_ENV = re.compile(
+    r"HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CEILING_DIRECTORIES"
+    r"|GIT_DISCOVERY_ACROSS_FILESYSTEM|GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM|PARAMETERS"
+    r"|COUNT|KEY_\d+|VALUE_\d+)")
+# Set last on every git call the hook makes: config it honours on purpose (through
+# GIT_CONFIG_GLOBAL or HOME) could otherwise point trace2 at a file or socket.
+NO_TRACE = {"GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
 
 # git global options that consume the FOLLOWING token as their argument; we skip
 # both so the real subcommand isn't misread (e.g. `git -C /path commit`).
@@ -78,6 +95,9 @@ PUSH_KEY = re.compile(r"remote\..+\.push", re.I | re.S)
 MIRROR_KEY = re.compile(r"remote\..+\.mirror", re.I | re.S)
 ALIAS_KEY = re.compile(r"alias\..+", re.I | re.S)
 FORCING_KEYS = (PUSH_KEY, MIRROR_KEY, ALIAS_KEY)
+# Names a file that can hold any of them. Only --config-env hides the name from the
+# hook; from -c or GIT_CONFIG_KEY_<n>, git reads the file when the hook asks it.
+INCLUDE_KEY = re.compile(r"include(?:if\..+)?\.path", re.I | re.S)
 FALSE ={"false", "no", "off", "0", ""}  # git's false spellings for a boolean
 ENV_CONFIG_KEY = re.compile(r"GIT_CONFIG_KEY_\d+=(.*)", re.S)
 ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
@@ -101,8 +121,15 @@ GIT_BUILTINS = {
     "update-ref", "version", "worktree",
 }
 MAX_ALIAS_DEPTH = 8
+# Aliases can call several aliases each, so expansions grow exponentially with depth;
+# past this many in one command line the hook denies instead of timing out.
+MAX_ALIAS_EXPANSIONS = 256
+ALIAS_EXPANSIONS = [0]
 # The last part of a config key; anything else (`git grep x src/`) can't be an alias.
 ALIAS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+
+# Where git looks for the ref a short name such as `topic` names.
+REF_PREFIXES = ("", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/")
 
 # git push options whose value is the next word, so it isn't read as the remote.
 PUSH_VALUE_OPTS = {"-o", "--push-option", "--receive-pack", "--exec"}
@@ -170,12 +197,17 @@ def resolve_repo(repo_c, envelope) -> str:
 
 
 def run_git(repo: str, *args, env=None):
-    """Run a git command in repo; return stripped stdout, or None on any failure."""
+    """Run a git command in repo; return stripped stdout, or None on any failure.
+
+    git is found on the hook's own PATH. `env` adds variables from the command being
+    judged, so it may only hold CONFIG_ENV names.
+    """
+    own_env = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG"}
     try:
         res = subprocess.run(
             ["git", "-C", repo, *args],
             capture_output=True, text=True, timeout=GIT_TIMEOUT,
-            env={**os.environ, **env} if env else None,
+            env={**own_env, **(env or {}), **NO_TRACE},
         )
     except (subprocess.SubprocessError, OSError):
         return None
@@ -331,6 +363,16 @@ def check_force_push(flags, push_args):
             )
 
 
+def reset_shell_state(cwd: str, aliases: bool = True):
+    """Start walking the command line from its beginning; `aliases` False keeps the
+    aliases already seen, which a config write has stored for good."""
+    global CWD
+    CWD = cwd
+    SHELL_ENV.clear()
+    if aliases:
+        NEW_ALIASES.clear()
+
+
 def track_shell_state(argv):
     """Follow `cd` and `export` through one command line, so a later git command's
     config is read where, and with the environment, it will actually run."""
@@ -351,7 +393,7 @@ def track_shell_state(argv):
 def config_scope(tokens, global_opts):
     """Where and how the git command in tokens reads config, as a hashable
     (cwd, global options, env) triple: the cwd after any earlier `cd`, its -c/-C
-    style options, and exported plus inline env assignments."""
+    style options, and exported plus inline assignments of CONFIG_ENV variables."""
     opts = []
     for i, opt in enumerate(global_opts):
         if opt in CONFIG_SCOPE_OPTS and i + 1 < len(global_opts):
@@ -365,7 +407,7 @@ def config_scope(tokens, global_opts):
         m = ASSIGNMENT.fullmatch(t)
         if m:
             env[m.group(1)] = m.group(2)
-    return CWD, tuple(opts), tuple(env.items())
+    return CWD, tuple(opts), tuple((k, v) for k, v in env.items() if CONFIG_ENV.fullmatch(k))
 
 
 @functools.lru_cache(maxsize=None)
@@ -377,9 +419,8 @@ def read_config(scope, *args):
 
 
 def push_target(push_args):
-    """(remote, names_refspecs) for a push: the remote it names (None for the
-    default) and whether it names refspecs, which make git ignore the remote's
-    configured push refspecs."""
+    """(remote, refspecs) for a push: the remote it names (None for the default, or
+    for one the hook can't read) and the refspecs it names."""
     positional, repo = [], None
     it = iter(push_args)
     for arg in it:
@@ -391,7 +432,39 @@ def push_target(push_args):
             next(it, None)
         elif not arg.startswith("-"):
             positional.append(arg)
-    return (positional[0] if positional else repo), len(positional) > 1
+    remote = positional[0] if positional else repo
+    if remote is not None and ("$" in remote or "`" in remote):
+        remote = None  # one the hook can't read could be any of them
+    return remote, positional[1:]
+
+
+@functools.lru_cache(maxsize=None)
+def local_refs(scope) -> frozenset:
+    """Full names of the local refs where the command reads config."""
+    cwd, opts, env = scope
+    out = run_git(cwd, *opts, "for-each-ref", "--format=%(refname)", env=dict(env))
+    return frozenset((out or "").splitlines())
+
+
+def stored_refspec_applies(stored: str, refspecs, refs) -> bool:
+    """True if git uses the configured push refspec `stored` for a push naming
+    `refspecs`: always when there are none. Otherwise only for a refspec without a
+    destination (`topic`) that names a local ref in `refs` (so never HEAD), when
+    the stored refspec has a destination and its source matches that ref's full
+    name. git's refspecs know one wildcard, `*`. A refspec the hook can't read
+    (`"$branch"`, `"$(git branch --show-current)"`) is taken to match."""
+    if not refspecs:
+        return True
+    source, _, dest = stored.strip().lstrip("+").partition(":")
+    if not dest:
+        return False
+    pattern = re.compile(re.escape(source).replace(r"\*", ".*"), re.S)
+    return any(
+        "$" in ref or "`" in ref or any(
+            pattern.fullmatch(prefix + ref)
+            for prefix in REF_PREFIXES if prefix + ref in refs)
+        for ref in refspecs if ":" not in ref
+    )
 
 
 def check_stored_push_config(scope, push_args):
@@ -399,16 +472,18 @@ def check_stored_push_config(scope, push_args):
 
     Reads the config git itself would use, so a '+' refspec or mirror mode is
     caught however it got there: git config, an include file, GIT_CONFIG_GLOBAL,
-    or an edited .git/config. A push naming no remote checks every remote.
+    or an edited .git/config. A push naming no remote, or one the hook can't read,
+    checks every remote.
     """
-    remote, names_refspecs = push_target(push_args)
+    remote, refspecs = push_target(push_args)
     out = read_config(scope, "--get-regexp", r"^remote\..*\.(push|mirror)$")
     for line in (out or "").splitlines():
         key, sep, value = line.partition(" ")
         if remote is not None and key[len("remote."):key.rfind(".")] != remote:
             continue
-        if names_refspecs and PUSH_KEY.fullmatch(key):
-            continue  # refspecs on the command line replace remote.<name>.push
+        if PUSH_KEY.fullmatch(key) and not stored_refspec_applies(
+                value, refspecs, local_refs(scope) if refspecs else frozenset()):
+            continue
         if forces_push(key, value if sep else None):  # a bare `mirror` line is true
             deny(
                 f"this push would force-push: git config sets {key} = {value!r}. "
@@ -422,15 +497,20 @@ def check_alias_call(sub, sub_args, global_opts, scope, depth):
     `git -c alias.p=push p --force` is a force-push."""
     if not ALIAS_NAME.fullmatch(sub):
         return  # not a valid config key, so git can't have an alias by that name
-    value = read_config(scope, "--get", f"alias.{sub}")
-    if not value:
+    # Both the value set earlier in this command line and the one git reads now:
+    # the earlier write may have gone to another file or repo.
+    values = [v for v in dict.fromkeys((
+        NEW_ALIASES.get(sub.lower()), read_config(scope, "--get", f"alias.{sub}"))) if v]
+    if not values:
         return
-    if depth >= MAX_ALIAS_DEPTH:
+    ALIAS_EXPANSIONS[0] += 1
+    if depth >= MAX_ALIAS_DEPTH or ALIAS_EXPANSIONS[0] > MAX_ALIAS_EXPANSIONS:
         deny(f"git alias {sub!r} expands through too many aliases to check; run it "
              "yourself in a terminal.")
     env = [f"{k}={v}" for k, v in scope[2]]
-    for argv in alias_argvs(value, [*env, "git", *global_opts], sub_args):
-        check_argv(argv, depth + 1)
+    for value in values:
+        for argv in alias_argvs(value, [*env, "git", *global_opts], sub_args):
+            check_argv(argv, depth + 1)
 
 
 def alias_argvs(value: str, prefix, call_args=()):
@@ -468,27 +548,28 @@ def check_config_value(key: str, value, depth):
             check_push_routes(argv, depth + 1)
 
 
-def check_hidden_config(key: str):
+def check_hidden_config(key: str, keys=FORCING_KEYS):
     """Deny a forcing-capable key whose value the hook cannot see (env vars)."""
-    if any(k.fullmatch(key) for k in FORCING_KEYS):
+    if any(k.fullmatch(key) for k in keys):
         deny(
             f"{key} is set from an environment variable this hook can't read, so it "
-            "could hold a force-push refspec, mirror mode, or forcing alias. Pass it "
-            "with `git -c {key}=<value>` instead, or run it yourself in a terminal."
+            "could bring in a force-push refspec, mirror mode, or forcing alias. Pass it "
+            f"with `git -c {key}=<value>` instead, or run it yourself in a terminal."
         )
 
 
 def check_config_overrides(global_opts, depth):
     """Check one-off config given to git itself: -c and --config-env."""
+    from_env = (*FORCING_KEYS, INCLUDE_KEY)
     for i, opt in enumerate(global_opts):
         nxt = global_opts[i + 1] if i + 1 < len(global_opts) else None
         if opt == "-c" and nxt is not None:
             key, sep, value = nxt.partition("=")
             check_config_value(key, value if sep else None, depth)
         elif opt == "--config-env" and nxt is not None:
-            check_hidden_config(nxt.partition("=")[0])
+            check_hidden_config(nxt.partition("=")[0], from_env)
         elif opt.startswith("--config-env="):
-            check_hidden_config(opt[len("--config-env="):].partition("=")[0])
+            check_hidden_config(opt[len("--config-env="):].partition("=")[0], from_env)
 
 
 def check_env_config(tokens):
@@ -515,6 +596,8 @@ def check_config_set(args, depth):
             value = next((a for a in args[i + 1:] if not a.startswith("-")), None)
             if value is not None:  # no value is a read: `git config <key>`
                 check_config_value(arg, value, depth)
+                if ALIAS_KEY.fullmatch(arg):
+                    NEW_ALIASES[arg[len("alias."):].lower()] = value
 
 
 def check_remote_add_mirror(args):
@@ -557,6 +640,7 @@ def check_argv(argv, depth=0):
     """Rules that apply to a command wherever it came from: an alias expansion, or
     the quote-aware split that also reaches into sh -c, eval and ssh."""
     check_destructive(argv)
+    check_sql_drop(" ".join(argv), argv)
     check_push_routes(argv, depth)
 
 
@@ -641,7 +725,6 @@ def check_sql_drop(segment: str, tokens):
 
 
 def main() -> None:
-    global CWD
     envelope = read_payload()  # fail open on a malformed envelope
     cmd = bash_command(envelope)
     if not cmd:
@@ -654,20 +737,36 @@ def main() -> None:
     # no extra git calls. Unbalanced quotes still get the push checks on a
     # best-effort split, but not the destructive-command checks, which fail open
     # on unparseable input as before.
-    CWD = start
+    # command_argvs() yields the substitutions inside double quotes last, so they are
+    # judged in the state after every later `cd` and `export`. A substitution runs
+    # before the command around it, in a subshell of its own, so judge each one in the
+    # state at the start too. Where the shell state in between differs from both, as
+    # in `cd X && echo "$(...)"; cd -`, a substitution is never judged in the
+    # directory and environment it runs in, and a nested one is judged without the
+    # `cd` of the one around it: placing them exactly would mean following the
+    # shell's control flow.
+    reset_shell_state(start)
+    for inner in quoted_substitutions(cmd):
+        reset_shell_state(start, aliases=False)
+        try:
+            argvs = list(command_argvs(inner, fallback=False))
+        except ValueError:
+            continue
+        for argv in argvs:
+            track_shell_state(argv)
+            check_argv(argv)
+    reset_shell_state(start, aliases=False)
     try:
         for argv in command_argvs(cmd, fallback=False):
             track_shell_state(argv)
             check_argv(argv)
     except ValueError:
-        CWD = start
-        SHELL_ENV.clear()
+        reset_shell_state(start)
         for argv in command_argvs(cmd):
             track_shell_state(argv)
             check_push_routes(argv)
 
-    CWD = start
-    SHELL_ENV.clear()
+    reset_shell_state(start)
     for segment in split_segments(cmd):
         if not segment.strip():
             continue

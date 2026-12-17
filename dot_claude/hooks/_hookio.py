@@ -101,8 +101,92 @@ def _runs_commands(argv) -> bool:
     )
 
 
+# What quoted_substitutions() stops at outside and inside double quotes. Outside: an
+# escape, a single-quoted string, a comment, a here-document's delimiter, and the
+# characters that open or close something. A here-document delimiter is recognised
+# only in plain forms; any other (`<<EOF.x`) leaves its body to be read as code.
+_IN_CODE = re.compile(
+    r"""\\.|'[^']*'|(?<![^\s;&|()])\#[^\n]*|<<<"""
+    r"""|<<-?[ \t]*(?:'(?P<sq>[^'\n]+)'|"(?P<dq>[^"\n]+)"|\\?(?P<word>[A-Za-z_][\w-]*))"""
+    r"""(?=[\s;&|<>()]|$)|["()`\n]""", re.S)
+_IN_QUOTES = re.compile(r'\\.|\$\(|["`]', re.S)
+
+
+def _heredoc_end(cmd: str, pos: int, delimiter: str) -> int:
+    """Where the first line at or after pos that is delimiter ends, or -1. Leading
+    tabs are dropped, as `<<-` does."""
+    while pos < len(cmd):
+        end = cmd.find("\n", pos)
+        end = len(cmd) if end < 0 else end
+        if cmd[pos:end].lstrip("\t") == delimiter:
+            return end
+        pos = end + 1
+    return -1
+
+
+def quoted_substitutions(cmd: str):
+    """The commands in `$(...)` and backticks inside double quotes, which the shell
+    runs although they are part of a quoted word: `echo "$(git push -f)"`.
+
+    One left-to-right scan. A nested substitution is returned on its own, with "_" in
+    its place in the one around it, so the results together are no longer than cmd.
+    Single-quoted text, comments and here-document bodies are skipped: a body is far
+    more often prose, such as a commit message, than commands.
+    """
+    found, heredocs, pos = [], [], 0
+    # One [closing token, text so far, open parentheses, inside double quotes] per
+    # nesting level; the first is cmd itself, which nothing closes.
+    frames = [["", [], 0, False]]
+    while True:
+        frame = frames[-1]
+        closer, text, depth, quoted = frame
+        m = (_IN_QUOTES if quoted else _IN_CODE).search(cmd, pos)
+        if m is None:
+            return found
+        tok = m.group()
+        text.append(cmd[pos:m.start()])
+        pos = m.end()
+        if tok == closer and (tok == "`" or not depth):
+            frames.pop()
+            found.append("".join(text))
+            frames[-1][1].append("_")
+            continue
+        if quoted and tok in ("$(", "`"):
+            frames.append([")" if tok == "$(" else "`", [], 0, False])
+            continue
+        if tok.startswith("#"):
+            continue
+        text.append(tok)
+        if tok == '"':
+            frame[3] = not quoted
+        elif tok == "(":
+            frame[2] += 1
+        elif tok == ")":
+            frame[2] -= 1
+        elif tok == "\n":
+            for delimiter in heredocs:
+                pos = _heredoc_end(cmd, pos, delimiter)
+                if pos < 0:
+                    return found  # unterminated: the rest is all body
+            heredocs = []
+        elif not quoted and tok.startswith("<<") and tok != "<<<":
+            heredocs.append(m["sq"] or m["dq"] or m["word"])
+
+
 def command_argvs(cmd: str, fallback: bool = True):
-    """Yield the argv of each simple command in cmd, with quoting resolved.
+    """Yield the argv of each simple command in cmd, with quoting resolved, then those
+    of the substitutions inside its double quotes. A substitution that can't be parsed
+    is skipped when `fallback` is False."""
+    yield from _plain_argvs(cmd, fallback)
+    for inner in quoted_substitutions(cmd):
+        try:
+            yield from _plain_argvs(inner, fallback)
+        except ValueError:
+            continue
+
+
+def _plain_argvs(cmd: str, fallback: bool):
+    """command_argvs() without the substitutions inside double quotes.
 
     Quote-aware, so `git commit -m "fix; ps e"` is one command whose message is
     one word. Redirections and their targets are dropped, so `git push 2>&1 -f`
