@@ -36,8 +36,8 @@ The Criteria, Review, and Proof section defines the levels, the proof, and the l
 first. Fetch, and compare against the remote copy of the branch the PR will target (`<PR base>`, such
 as `origin/main`), so that every reviewer sees the same diff.
 
-- **Reviewer**: a fresh subagent on Opus or stronger, with `model` set. Its prompt carries the user's
-  request word for word, the starting criteria, the chosen level, the diff range, the plan or spec
+- **Reviewer**: a fresh subagent on Opus or stronger, with `model` set. Its prompt carries the quoted
+  request (secrets redacted), the starting criteria, the chosen level, the diff range, the plan or spec
   path if there is one, and the evidence, and nothing else from the conversation. It reports bugs,
   design issues, deviations from the plan, and its judgment of the criteria, evidence, and level, and
   makes no edits. If `/code-review` cannot target the repository, it reviews the diff by hand at the
@@ -48,20 +48,19 @@ as `origin/main`), so that every reviewer sees the same diff.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
 - **Standard**: run the proof yourself, then send the evidence to one reviewer, told to run
   `/code-review medium <PR base>...HEAD` (`low` for a fix of a few lines) as part of its review.
-- **Deep**: run the `verifier` agent first, for the proof. Give it the request, the starting criteria,
+- **Deep**: run the `verifier` agent first, for the proof. Give it the same quoted request, the criteria,
   the diff range (which replaces its own search for a base branch), the plan or spec path, the
   ordinary uses to exercise, and the limits on live systems. The PR's criteria table uses its
   results, not yours, except for checks that need a browser or simulator, which it does not have: run
   those yourself and label them as yours. Then run these in parallel and triage the results together:
   - One reviewer, told to run `/code-review high <PR base>...HEAD` as part of its review.
 {{- if eq .machine "home" }}
-  - Codex, in the background, with the output sent to a scratch file. In a repository the user does
-    not own, use a second reviewer without `/code-review` instead, and do not send its code to Codex:
+  - Codex, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
     It reviews the code only; the other reviewer judges the criteria and evidence. Always name the
     model, because Codex's configured default is a faster, weaker one. The findings follow the last
-    `codex` line of the output. If Codex is unavailable or fails, use a second reviewer without
-    `/code-review` and say so in the PR.
+    `codex` line of the output. Never send Codex code from a repository the user does not own. There,
+    or if Codex fails, use a second reviewer without `/code-review` and say so in the PR.
 {{- else }}
   - A second reviewer, without `/code-review`. Do not send code from this machine to Codex: it may
     belong to a client.

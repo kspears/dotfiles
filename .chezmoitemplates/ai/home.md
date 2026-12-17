@@ -84,8 +84,8 @@
   round. When rounds keep finding problems, simplify the design instead of adding patches.
 - Stop the loop early, and ask, when the same problem has survived three fixes or when five rounds
   have not cleared everything; raising the level does not restart the count. Hand over what is open,
-  marked not met, with a recommended next step. Never present work as finished while a problem is
-  open.
+  marked not met, with a recommended next step, and do not push or open the PR until the user
+  answers. Never present work as finished while a problem is open.
 - The loop never overrides a rule that requires asking first: one-way doors, deleting files, public
   interfaces, and the rest of Ask for direction still apply to review fixes. Also ask when a fix
   would change a criterion.
@@ -96,9 +96,9 @@
   met, not met, or needs the user. Never mark one met from reading the code alone if it could have
   been run. For one that needs the user's eyes, account, or device, give the exact steps.
 - Repeat the table in the hand-over message, under the quoted request, with the number of rounds and
-  one line on any findings declined. Keep the quote out of the PR,
-  and leave private details (names, customer data, incidents, hosts, secrets) out of its criteria and
-  evidence; say in the hand-over what was left out.
+  one line on any findings declined. Keep the quote out of the PR, and leave private details (names,
+  customer data, incidents, hosts, secrets) out of its criteria and evidence; say in the hand-over
+  what was left out.
 
 ## Planned Work
 
