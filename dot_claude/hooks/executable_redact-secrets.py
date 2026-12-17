@@ -27,20 +27,24 @@ from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 
+# A value that refers to a secret instead of holding one: a call or subscript
+# (`PUSH_KEY = re.compile(...)`, `API_KEY = os.environ["X"]`, `TOKEN=$(cat f)`), a
+# shell variable (`$TOKEN`, `${TOKEN}`), or a <placeholder>.
+REFERENCE = r"(?![\w.$]*[(\[]|\$\{?\w+\}?(?![^\s\"',@])|<[^\s<>]*>)"
+
 # NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`
 # may have spaces or tabs around it, as in an INI file such as ~/.aws/credentials,
-# but not a line break, and is not `==`. A value that starts a call or subscript
-# (`PUSH_KEY = re.compile(...)`, `API_KEY = os.environ["X"]`) is code, not a secret.
+# but not a line break, and is not `==`.
 ENV_ASSIGN = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)|PGPASSWORD)"
-    r"([ \t]*=(?!=)[ \t]*)"
-    r"(?![\w.]*[(\[])"
-    r"([^\s\"',]+)",
+    r"([ \t]*=(?!=)[ \t]*)" + REFERENCE + r"([^\s\"',]+)",
     re.I,
 )
 
 # The password in a URL's user info: the part after `user:` and before `@host`.
-URL_PASSWORD = re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']+:)([^\s/@\"']+)(@)", re.I)
+URL_PASSWORD = re.compile(
+    r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']+:)" + REFERENCE + r"([^\s/@\"']+)(@)", re.I
+)
 
 # Known opaque secret shapes — match-and-replace the full token.
 SHAPE_PATTERNS = [

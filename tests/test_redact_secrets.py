@@ -84,6 +84,7 @@ class RedactSecretsTest(unittest.TestCase):
             ("MY_SECRET\t=\t", "tabbed", ""),
             ("export PGPASSWORD=", "pgfake", ""),
             ("PGPASSWORD=", "pgfake", " psql -h db"),
+            ("APP_SECRET=", "$ecret-but-literal", ""),
         ):
             line = prefix + value + suffix
             name = prefix.split("=")[0].split()[-1]
@@ -124,6 +125,12 @@ class RedactSecretsTest(unittest.TestCase):
             {"stdout": 'API_KEY = os.environ["API_KEY"]'},
             {"stdout": "token = get_token()\nif API_KEY == expected:"},
             {"stdout": "DEPLOY_KEY\n= value on the next line"},
+            # References to a secret, not the secret.
+            {"stdout": "export GITHUB_TOKEN=$(gh auth token)"},
+            {"stdout": "API_KEY=$API_KEY ./run\nDB_PASSWORD=${DB_PASSWORD}"},
+            {"stdout": "AWS_SECRET=<your-secret-here>"},
+            {"stdout": "git clone https://x-access-token:$GH_TOKEN@github.com/o/r"},
+            {"stdout": "postgres://app:${PGPASS}@db/app"},
             {"stdout": "https://user@github.com/o/r.git and http://host:8080/path"},
             "AKIA too short",
             [],
