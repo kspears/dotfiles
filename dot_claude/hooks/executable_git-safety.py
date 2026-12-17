@@ -124,6 +124,8 @@ MAX_ALIAS_DEPTH = 8
 # Aliases can call several aliases each, so expansions grow exponentially with depth;
 # past this many in one command line the hook denies instead of timing out.
 MAX_ALIAS_EXPANSIONS = 256
+# Distinct directories and environments a command line's substitutions are judged in.
+MAX_STATES = 16
 ALIAS_EXPANSIONS = [0]
 # The last part of a config key; anything else (`git grep x src/`) can't be an alias.
 ALIAS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
@@ -373,6 +375,30 @@ def reset_shell_state(cwd: str, aliases: bool = True):
         NEW_ALIASES.clear()
 
 
+def shell_state():
+    return CWD, tuple(SHELL_ENV.items())
+
+
+def check_substitutions(cmd: str, states):
+    """Check the commands in substitutions inside double quotes. Each runs in a
+    subshell, somewhere along the line that the hook does not place, so it is judged
+    from every state the line passes through. (A nested one is judged without the
+    `cd` of the one around it.)"""
+    global CWD
+    for inner in quoted_substitutions(cmd):
+        try:
+            argvs = list(command_argvs(inner, fallback=False))
+        except ValueError:
+            continue
+        for cwd, env in states:
+            CWD = cwd
+            SHELL_ENV.clear()
+            SHELL_ENV.update(env)
+            for argv in argvs:
+                track_shell_state(argv)
+                check_argv(argv)
+
+
 def track_shell_state(argv):
     """Follow `cd` and `export` through one command line, so a later git command's
     config is read where, and with the environment, it will actually run."""
@@ -419,8 +445,8 @@ def read_config(scope, *args):
 
 
 def push_target(push_args):
-    """(remote, refspecs) for a push: the remote it names (None for the default) and
-    the refspecs it names."""
+    """(remote, refspecs) for a push: the remote it names (None for the default, or
+    for one the hook can't read) and the refspecs it names."""
     positional, repo = [], None
     it = iter(push_args)
     for arg in it:
@@ -432,7 +458,10 @@ def push_target(push_args):
             next(it, None)
         elif not arg.startswith("-"):
             positional.append(arg)
-    return (positional[0] if positional else repo), positional[1:]
+    remote = positional[0] if positional else repo
+    if remote is not None and ("$" in remote or "`" in remote):
+        remote = None  # one the hook can't read could be any of them
+    return remote, positional[1:]
 
 
 @functools.lru_cache(maxsize=None)
@@ -733,26 +762,15 @@ def main() -> None:
     # no extra git calls. Unbalanced quotes still get the push checks on a
     # best-effort split, but not the destructive-command checks, which fail open
     # on unparseable input as before.
-    # command_argvs() yields the substitutions inside double quotes last, so they are
-    # judged in the state after every later `cd` and `export`. A substitution runs
-    # before the command around it, in a subshell of its own, so judge each one in the
-    # state at the start too. (A nested one is judged without the `cd` of the one
-    # around it.)
     reset_shell_state(start)
-    for inner in quoted_substitutions(cmd):
-        reset_shell_state(start, aliases=False)
-        try:
-            argvs = list(command_argvs(inner, fallback=False))
-        except ValueError:
-            continue
-        for argv in argvs:
-            track_shell_state(argv)
-            check_argv(argv)
-    reset_shell_state(start, aliases=False)
     try:
-        for argv in command_argvs(cmd, fallback=False):
+        states = [shell_state()]
+        for argv in command_argvs(cmd, fallback=False, substitutions=False):
             track_shell_state(argv)
             check_argv(argv)
+            if shell_state() not in states and len(states) < MAX_STATES:
+                states.append(shell_state())
+        check_substitutions(cmd, states)
     except ValueError:
         reset_shell_state(start)
         for argv in command_argvs(cmd):

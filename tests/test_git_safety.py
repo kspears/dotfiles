@@ -284,6 +284,8 @@ class ForcePushTest(GitSafetyTestCase):
         self.assertDenied('git push origin "$(git branch --show-current)"',
                           mentions="remote.origin.push")
         self.assertDenied('b=main; git push origin "$b"', mentions="remote.origin.push")
+        self.assertDenied('R=origin; git push "$R" main', mentions="force-push")
+        self.assertDenied('git push "$R"', mentions="force-push")
         self.assertAllowed("git push origin feat/x")
         self.assertAllowed("git push origin HEAD")
         self.assertAllowed("git push origin main:main")
@@ -402,6 +404,8 @@ class ForcePushTest(GitSafetyTestCase):
             f'cd {other} && echo "$(git push oth)"',
             'echo "$(git config alias.p push)"; git p --force',
             'ROOT="$(cd .. && pwd)"; out="$(git push mir)"',
+            f'cd {other} && echo "$(git push oth)"; cd {self.feature}',
+            f'cd {other}; x="$(git push oth)"; cd -',
             f'echo "$(cd {other})" "$(git push mir)"',
         ):
             with self.subTest(command=command):
@@ -447,6 +451,8 @@ class ForcePushTest(GitSafetyTestCase):
             "gh pr create --title x --body \"$(cat <<'EOF'\n- The \"odd\" rule: "
             "`git push -f`\n- (`rm -rf build` too)\nEOF\n)\"",
             "cat > notes.md <<'EOF'\nRun \"$(git push -f)\" yourself.\nEOF",
+            "cat > notes.md <<'EOF.md'\nRun \"$(git push -f)\" yourself.\nEOF.md",
+            "cat > notes.md <<\"END MSG\"\nRun \"$(git push -f)\" yourself.\nEND MSG",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

@@ -107,7 +107,8 @@ def _runs_commands(argv) -> bool:
 # only in plain forms; any other (`<<EOF.x`) leaves its body to be read as code.
 _IN_CODE = re.compile(
     r"""\\.|'[^']*'|(?<![^\s;&|()])\#[^\n]*|<<<"""
-    r"""|<<-?[ \t]*\\?(?P<q>["']?)(?P<heredoc>[A-Za-z_][\w-]*)(?P=q)(?=[\s;&|<>()]|$)|["()`\n]""", re.S)
+    r"""|<<-?[ \t]*(?:'(?P<sq>[^'\n]+)'|"(?P<dq>[^"\n]+)"|\\?(?P<word>[A-Za-z_][\w-]*))"""
+    r"""(?=[\s;&|<>()]|$)|["()`\n]""", re.S)
 _IN_QUOTES = re.compile(r'\\.|\$\(|["`]', re.S)
 
 
@@ -168,15 +169,17 @@ def quoted_substitutions(cmd: str):
                 if pos < 0:
                     return found  # unterminated: the rest is all body
             heredocs = []
-        elif not quoted and m["heredoc"]:
-            heredocs.append(m["heredoc"])
+        elif not quoted and tok.startswith("<<") and tok != "<<<":
+            heredocs.append(m["sq"] or m["dq"] or m["word"])
 
 
-def command_argvs(cmd: str, fallback: bool = True):
-    """Yield the argv of each simple command in cmd, with quoting resolved, then those
-    of the substitutions inside its double quotes. A substitution that can't be parsed
-    is skipped when `fallback` is False."""
+def command_argvs(cmd: str, fallback: bool = True, substitutions: bool = True):
+    """Yield the argv of each simple command in cmd, with quoting resolved, then (if
+    `substitutions`) those of the substitutions inside its double quotes. A
+    substitution that can't be parsed is skipped when `fallback` is False."""
     yield from _plain_argvs(cmd, fallback)
+    if not substitutions:
+        return
     for inner in quoted_substitutions(cmd):
         try:
             yield from _plain_argvs(inner, fallback)
