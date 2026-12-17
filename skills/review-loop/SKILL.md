@@ -83,7 +83,7 @@ the same diff.
   hand at the same depth.
 - Run `/simplify` only when the diff adds a lot of new code or a new abstraction. Run it, and commit its
   edits, before the proof and the reviews. When the session runs above Opus, have an Opus subagent run
-  it, since its reviewers otherwise run on the session's model.
+  it, since its own agents may run on the session's model.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
 - **Standard**: run the proof yourself, then send the evidence to one reviewer, told to run
   `/code-review medium <PR base>...HEAD` (`low` for a fix of a few lines) as part of its review.

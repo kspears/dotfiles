@@ -8,8 +8,8 @@
 
 - Run review subagents (plan, spec and blind code reviews) on Opus, even when the session runs
   on a stronger model such as Fable, and pass `model: "opus"` explicitly. A skill such as
-  `/simplify` or `/code-review` starts its own agents without a `model`; when the session is
-  above Opus, run it inside an Opus subagent instead of in the session.
+  `/simplify` or `/code-review` starts its own agents, which may run on the session's model; when
+  the session is above Opus, run it inside an Opus subagent instead of in the session.
 - Run a subagent on a model above Opus only when the user asks for it. Always pass `model`. One
   started without it gets Opus from `CLAUDE_CODE_SUBAGENT_MODEL` unless its definition names a
   model. The built-in Plan agent ignores that default and takes the session's model unless
