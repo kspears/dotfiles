@@ -28,9 +28,9 @@
 
 - Before building, write down the criteria the result must meet: the spec's or plan's acceptance
   criteria, or the request restated as a few checkable statements (one is enough for a small change).
-  Quote the request word for word above them, and show both to the user in the first update. When the
-  user adds or changes a requirement later, add their words to the quote and update the criteria. Do
-  not weaken or drop a criterion without asking.
+  Quote the request word for word above them, with any secret in it replaced by `REDACTED`, and show
+  both to the user in the first update. When the user adds or changes a requirement later, add their
+  words to the quote and update the criteria. Do not weaken or drop a criterion without asking.
 - Before opening any PR, pick its review level from what happens if the change is wrong and how hard
   that is to undo, not from its line count. Undoing means reversing the effect, not only reverting
   the commit. If two levels fit, take the higher one when a mistake could do lasting harm to users,
@@ -76,15 +76,16 @@
 - Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
   broken main path), when the fixes rewrite much of the change, or when later commits call for it,
   even after the PR opens. Then run the new level's review and proof on the whole diff.
-- Reviews loop until clean. Fix the confirmed findings and commit, rerun the proof those fixes could
-  affect (at Deep, the clean-context agent reruns it), update the criteria table, and check the fixes
-  again: reread them yourself at Quick, and at Standard when they change only a few lines; otherwise
-  give them to one independent reviewer. Each check, your own reread included, is a round. Repeat
-  until a round finds no new correctness, security, or criteria problem. Style suggestions do not
-  start another round.
-- Do not present work as finished while such a problem is open. If a third round still finds new
-  serious problems, rethink the approach instead of patching it again. If the round after that does
-  too, stop and hand over what is still open, marked not met.
+- Reviews loop until no correctness, security, or criteria problem is open. The first review is round
+  one. After each round, fix the confirmed findings and commit, rerun the proof those fixes could
+  affect (at Deep, the clean-context agent reruns it), update the criteria table, and check again,
+  which is the next round: reread the fixes yourself at Quick, and at Standard when they change only
+  a few lines; otherwise give them to one independent reviewer. Style suggestions never need another
+  round. When rounds keep finding problems, simplify the design instead of adding patches.
+- Stop the loop early, and ask, when the same problem has survived three fixes or when five rounds
+  have not cleared everything; raising the level does not restart the count. Hand over what is open,
+  marked not met, with a recommended next step. Never present work as finished while a problem is
+  open.
 - The loop never overrides a rule that requires asking first: one-way doors, deleting files, public
   interfaces, and the rest of Ask for direction still apply to review fixes. Also ask when a fix
   would change a criterion.
@@ -94,7 +95,8 @@
   was checked and what was observed (command and result, before and after, or a screenshot). Mark it
   met, not met, or needs the user. Never mark one met from reading the code alone if it could have
   been run. For one that needs the user's eyes, account, or device, give the exact steps.
-- Repeat the table in the hand-over message, under the quoted request. Keep the quote out of the PR,
+- Repeat the table in the hand-over message, under the quoted request, with the number of rounds and
+  one line on any findings declined. Keep the quote out of the PR,
   and leave private details (names, customer data, incidents, hosts, secrets) out of its criteria and
   evidence; say in the hand-over what was left out.
 
@@ -117,7 +119,7 @@ Stop and ask only at a one-way door:
 - Deleting data that has no backup, or migrating real data.
 - Secrets, credentials, security settings, money, or messages sent to anyone.
 - Departing from a decision in the spec or from the plan's scope.
-- The same problem failing three times.
+- The same problem failing three times, or the review loop reaching its limit.
 
 ## Personal Tools
 
