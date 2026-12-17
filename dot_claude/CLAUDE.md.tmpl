@@ -1,6 +1,6 @@
 # Global Claude Rules
 
-{{ template "ai/profile.md" . }}
+@~/AGENTS.md
 
 ## Claude Code
 
@@ -25,16 +25,12 @@
   reference files, and ask for a findings report rather than edits. Apply what is valid before
   exiting plan mode.
 {{ if ne .machine "work" -}}
-- On home and consulting machines, add the literal marker line `<!-- plan-reviewed -->` after the
+- Add the literal marker line `<!-- plan-reviewed -->` after the
   review. The `plan-review-gate.py` hook blocks `ExitPlanMode` until that marker is present.
 {{ end }}
-
+{{ if eq .machine "work" -}}
 ### Blind review after implementation
 
-{{ if ne .machine "work" -}}
-- This section applies at the Full review level only (Git Workflow). Light goes straight to its
-  pass; Skip has none.
-{{ end -}}
 - Once implementation is complete and committed, and before running `/simplify` or `/code-review`,
   spawn a blind subagent with no conversation context. Its prompt carries the plan file path, the
   diff of the changes, and the goal — nothing from the current conversation.
@@ -57,12 +53,12 @@
   recommendation, checked against the code before it is written. More than three means the PR is
   too big or the plan missed something; say that instead of padding the list. With nothing to
   escalate, the section reads `Nothing. Safe to review at skim depth.`, so an empty section is a
-  decision, not an omission.{{ if ne .machine "work" }} Every PR has the section, whatever its
-  review level, and a level that a reviewer later judges too low is an escalation.{{ end }}
+  decision, not an omission.
 - A diff that touches sign-in, permissions, secrets, cryptography, deletion of user data, or
   untrusted input that reaches a model gets at least one item naming that area and what to look
   at, even when every reviewer passed it.
 
+{{ end -}}
 ### Memory
 
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the

@@ -6,48 +6,58 @@
 - Use `feat/short-description` or `fix/short-description` when the repository has no stricter convention.
 - Never rewrite pushed history or force-push.
 - Commit completed work on the branch automatically — do not ask for confirmation.
-- After committing, stop and wait for the user to test manually, except for planned work (below).
-- Once the user confirms the change is good, push and open a PR automatically — no extra prompting.
-  For planned work, push and open the PR without waiting for that confirmation.
-- Before opening any PR, size its review to what the change can break. Judge the final diff,
-  including commits pushed after the PR opens, and rerun the pass if the level rises. When unsure,
-  take the higher level. Never open the PR before that level's pass has run. State the level and
-  why right after the PR description's opening sentences.
-  - **Skip**: only comments or prose (typos, dates, links, wording) that no program, template, or
-    parser reads, changing no rule, instruction, or ownership claim. No pass; list the changed
-    files with that claim so the user can check it.
-  - **Light**: under about 30 changed lines, and either docs that people or agents act on
-    (`AGENTS.md`, runbooks, READMEs) or declarative config (not templates or scripts) whose plan
-    or dry run shows no destroy or replace. One pass that checks the change against the repo,
-    findings addressed first (Claude Code: `/code-review` for config; for docs, one subagent asked
-    to check them against the repo for contradictions, stale facts, and duplication).
-  - **Full**: everything else, and, whatever its size, any change touching sign-in, permissions,
-    secrets, cryptography, networking or firewalls, DNS or mail delivery, deletion of data,
-    destroying or replacing live infrastructure, CI or deploy pipelines, untrusted input that
-    reaches a model, or agent instructions, hooks, or settings that govern review, approval,
-    deploys, or safety. A simplification and code-quality pass, findings addressed first (Claude
-    Code: the blind review, then `/simplify`, then `/code-review`).
+- Once the work is complete and committed, follow the `review-loop` skill, push, open the PR, and hand
+  over the evidence, without waiting for a manual test. This replaces the shared rule to stop for one,
+  except in step-by-step mode. In a repository the user does not own, such as a client's, hand over the
+  evidence first and ask before pushing or opening the PR.
 - When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
   That single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
 - Never merge, tag, or release unless explicitly requested.
 - Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
   `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
-  default-branch deploy silently reverts it. Before the merge, the manual test is the plan, dry
-  run, or a non-production environment; verify the live system after the deploy. Deploy a feature
+  default-branch deploy silently reverts it. Before the merge, the proof is the plan, dry run,
+  or a non-production environment; verify the live system after the deploy. Deploy a feature
   branch only with the user's say-so, then open its PR next.
 - When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
   as the default.
 - When asked to check a CI pipeline, run `gh run` commands directly rather than asking first.
 
+## Criteria, Review, and Proof
+
+The user decides from evidence that the result meets the starting criteria, not by reading the diff.
+
+- Before building, write down the criteria the result must meet: the spec's or plan's acceptance
+  criteria, or the request restated as a few checkable statements (one is enough for a small change).
+  Quote the request word for word above them, with any secret in it replaced by `REDACTED`, and show
+  both to the user in the first update. When the user adds or changes a requirement later, add their
+  words to the quote and update the criteria. Do not weaken or drop a criterion without asking.
+- Before opening any PR or calling work done, read and follow the `review-loop` skill, whatever the
+  size of the change. It defines the review levels, the proof, the loop, and the PR sections. If the
+  skill is missing, say so and ask before opening the PR.
+- The level follows the harm a mistake could do, not the size of the change. Quick is for docs and
+  harmless config, Standard for code. Even a one-line change to sign-in, permissions, secrets,
+  networking, DNS, CI, data deletion, deploys, or the rules agents work under can be Deep: check the
+  skill's list.
+- Never open the PR before that level's proof and reviews are done. Proof means running the change.
+  Reviews come from an agent that did not write it, except at Quick.
+- Fix what reviews find and recheck until no correctness, security, or criteria problem is open. Never
+  present work as finished while one is.
+- No review or proof overrides a rule that requires asking first, changes a live system, or sends code
+  from a repository the user does not own to another company's model.
+- Hand over a table of each criterion, how it was checked, what was observed, and whether it is met.
+  Keep the quoted request and private details (names, customer data, incidents, hosts, secrets) out of
+  the PR.
+
 ## Planned Work
 
 When a spec in `docs/specs/` and a reviewed plan exist and the user has approved the plan, carry
 the plan out without stopping between milestones. Implement, test, and iterate until the checks
-pass; run the Full review (the blind review, `/simplify`, and `/code-review`) whatever the plan's
-size; push the branch and open the PR; then hand over the finished result for refinement. Post a
-one-line note at each milestone without waiting for an answer. Make reversible decisions yourself
-and list them in the PR description.
+pass; follow the `review-loop` skill for the whole diff; push the branch and open the PR; then hand
+over the evidence. In a repository the user does not own, approving the plan does
+not approve publishing: hand over the evidence and ask before pushing. Post a one-line note at each
+milestone without waiting for an answer. Make reversible decisions yourself and list them in the PR
+description.
 
 Stop and ask only at a one-way door:
 
@@ -58,7 +68,7 @@ Stop and ask only at a one-way door:
 - Deleting data that has no backup, or migrating real data.
 - Secrets, credentials, security settings, money, or messages sent to anyone.
 - Departing from a decision in the spec or from the plan's scope.
-- The same problem failing three times.
+- The same problem failing three times, or the review loop reaching its limit.
 
 ## Personal Tools
 
