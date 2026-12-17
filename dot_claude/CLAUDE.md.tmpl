@@ -29,29 +29,64 @@
   review. The `plan-review-gate.py` hook blocks `ExitPlanMode` until that marker is present.
 {{ end }}
 
+{{ if ne .machine "work" -}}
+### Running each review level
+
+The levels and what counts as proof are defined under Git Workflow. Commit the work first.
+
+- **Quick**: no subagents, `/code-review`, or `/simplify`.
+- **Standard**: `/code-review medium`, and run the proof yourself.
+- **Deep**: run these three in parallel, then triage the results together:
+  - `/code-review high`.
+  - The `verifier` agent. Give it the goal, the diff range, and the ordinary uses to exercise.
+{{- if eq .machine "home" }}
+  - Codex, in the background, with the output sent to a scratch file:
+    `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <default branch>`.
+    Always name the model, because Codex's configured default is a faster, weaker one. The findings
+    follow the last `codex` line of the output. If Codex is unavailable or fails, use the blind
+    reviewer below and say so in the PR.
+{{- else }}
+  - The blind reviewer below. Do not send code from this machine to Codex: it may belong to a
+    client.
+{{- end }}
+- **Blind reviewer**: an Opus or stronger subagent with no conversation context. Its prompt carries
+  the plan file path if there is one, the diff, and the goal, and nothing else from the
+  conversation. It reports bugs, design issues, and deviations from the plan, and makes no edits.
+- Reproduce a serious finding before acting on it or escalating it. If it cannot be reproduced, say
+  so.
+- Run `/simplify` only when the diff adds a lot of new code or a new abstraction, and run it before
+  the reviews so they see the final code.
+{{- else -}}
 ### Blind review after implementation
 
-{{ if ne .machine "work" -}}
-- This section applies at the Full review level only (Git Workflow). Light goes straight to its
-  pass; Skip has none.
-{{ end -}}
 - Once implementation is complete and committed, and before running `/simplify` or `/code-review`,
   spawn a blind subagent with no conversation context. Its prompt carries the plan file path, the
   diff of the changes, and the goal — nothing from the current conversation.
 - Ask it for bugs, design issues, and deviations from the plan, as a findings report rather than
   edits. Triage its findings as below, then proceed to `/simplify` → `/code-review` → PR.
+{{- end }}
 
 ### Review triage and escalation
 
+{{ if ne .machine "work" -}}
+- Sort every finding (`/code-review`, Codex, blind review, `verifier`, `/simplify`, CI reviewers)
+  into one of three outcomes:
+{{- else -}}
 - Sort every review finding (blind review, `/simplify`, `/code-review`, CI reviewers) into one of
   three outcomes:
+{{- end }}
   - **Fix**: mechanical and reversible. Apply it without mention.
   - **Note**: applied, but a reviewer would want to know. One line in the PR description.
   - **Escalate**: anything the "Ask for direction" rule under Autonomy and Decisions covers, a
     security or privacy tradeoff accepted rather than fixed, anything that could not be verified,
-    and every finding you would reject or only partly apply.
+{{ if ne .machine "work" }}    and every correctness, security, or data-loss finding you would reject or only partly apply.
+- Never drop a finding silently. The author does not get the last word on a correctness, security,
+  or data-loss finding against its own work: rejecting one is an escalation. List declined style and
+  simplification suggestions, with the reason, under the PR's detailed changes instead.
+{{ else }}    and every finding you would reject or only partly apply.
 - Never drop a finding silently. The author does not get the last word on a finding against its
   own work: rejecting one is an escalation.
+{{ end -}}
 - Put a `## Needs your call` section right after the PR description's opening sentences: at most
   three escalations, most important first. Each stands alone with what it is, why it matters, the options, and a
   recommendation, checked against the code before it is written. More than three means the PR is
