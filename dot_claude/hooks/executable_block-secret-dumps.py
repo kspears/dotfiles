@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-Bash hook: deny commands obviously designed to spill secrets.
+"""Pre-Bash hook: deny commands that plainly spill secrets.
 
 Reads a PreToolUse JSON envelope on stdin; if the command matches any of the
 known secret-dumping patterns, returns a permissionDecision=deny payload with
@@ -8,13 +8,14 @@ the tool call proceeds.
 
 Scope: this is a seatbelt against accidental or careless dumps, not a sandbox.
 It matches the plain, literal forms of each command. Spellings built to evade it
-(globs, braces or variables standing in for a name, `$(printf ...)`, another language's
-runtime) are out of scope: catching them by reading the command as text does not
-converge, and blocking every glob broke ordinary commands such as `ls *`. Output
-that does reach the transcript still passes through redact-secrets.py.
+are out of scope: globs, braces or variables standing in for a name, and names
+assembled at run time (`$(printf ...)`, string concatenation in another
+language). Catching those by reading the command as text does not converge, and
+blocking every glob broke ordinary commands such as `ls *`.
 
 A single-line command can be hundreds of KB, so every matcher does work linear
-in its length: a hook that times out lets the command through.
+in its length: a hook that times out lets the command through. (The shlex
+unquoting in main() is slower on one very long unbroken word.)
 """
 import os
 import re
@@ -169,11 +170,12 @@ def ps_shows_environment(argvs) -> bool:
 
 
 # --- /proc/<pid>/environ (text-based, literal) ------------------------------------
-# Catches the plain forms: a path ending in /environ (`cat /proc/1/environ`), or /proc
-# and the word environ in one command (`cd /proc/self && cat environ`). Spellings
-# built to hide the name, such as globs (`cat /proc/1/env*`) or variables, are out of
-# scope (see the module docstring). Two independent searches instead of one
-# `/proc/.*environ` regex, which backtracks from every /proc/ on a long line.
+# Catches the plain forms: a path component named environ (`cat /proc/1/environ`), or
+# a literal /proc and the word environ in one command (`cd /proc/self && cat environ`).
+# Spellings that hide either name, such as globs (`cat /proc/1/env*`, `cd /p*/1`) or
+# variables, are out of scope (see the module docstring). Two independent searches
+# instead of one `/proc/.*environ` regex, which backtracks from every /proc/ on a long
+# line.
 PROC = re.compile(r"/proc(?![\w.-])")
 PATH_ENVIRON = re.compile(r"/environ(?![\w.-])")  # not src/environ.py
 ENVIRON_WORD = re.compile(r"(?<![\w.])environ\b")  # not os.environ
