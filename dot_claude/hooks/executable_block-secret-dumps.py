@@ -72,6 +72,8 @@ KUBECTL_VALUE_FLAGS = {
     "-L", "--label-columns", "--sort-by", "-s", "--server", "--as", "--as-group",
     "--template",
 }
+# Shorthands that take a value, which ends a cluster of them (`-An prod`).
+KUBECTL_SHORT_VALUE = set("nlfcLsko")
 
 
 def is_secret_resource(word: str) -> bool:
@@ -96,14 +98,25 @@ def kubectl_gets_secret_yaml(argvs) -> bool:
             if skip:
                 skip = False
                 continue
+            nxt = args[i + 1].lower() if i + 1 < len(args) else ""
             if arg.lower() in ("-o", "--output"):
-                nxt = args[i + 1].lower() if i + 1 < len(args) else ""
                 output = output or nxt in ("yaml", "json")
                 skip = True
             elif KUBECTL_OUTPUT.fullmatch(arg):
                 output = True
             elif arg in KUBECTL_VALUE_FLAGS:
                 skip = True
+            elif arg.startswith("-") and not arg.startswith("--"):
+                # A cluster of shorthands, such as `-Ao yaml`, `-Aojson` or `-An prod`.
+                for j, c in enumerate(arg[1:], 2):
+                    if c in "oO":
+                        value = arg[j:].removeprefix("=").lower() or nxt
+                        output = output or value in ("yaml", "json")
+                        skip = j == len(arg)
+                        break
+                    if c in KUBECTL_SHORT_VALUE:
+                        skip = j == len(arg)
+                        break
             elif is_secret_resource(arg):
                 secret = True
         if secret and output:
@@ -115,13 +128,23 @@ def kubectl_gets_secret_yaml(argvs) -> bool:
 # Options whose value is the next word (or the rest of the cluster). Union of
 # procps (Linux) and macOS ps, so `-o user` and `ps U kevin` aren't read as flags.
 PS_DASH_ARG = set("CGgOopqstUu")
+# Of those, the ones that are plain flags on macOS: read as a flag when more letters
+# follow in the same word, so macOS `ps -CE` is caught and `ps -C sleep` is not.
+PS_DASH_MACOS_FLAG = set("Cg")
 PS_BSD_ARG = set("OopqtUk")
 PS_LONG_ARG = {"--sort", "--format", "--cols", "--columns", "--width", "--lines",
                "--rows", "--pid", "--ppid", "--sid", "--tty", "--user", "--User",
                "--group", "--Group", "--quick-pid"}
 # Tools with their own `ps` subcommand (`docker compose ps web`).
 PS_OWNERS = {"docker", "podman", "compose", "docker-compose", "podman-compose",
-             "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus"}
+             "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus", "kubectl"}
+# Options of the container tools and their `exec` subcommands whose value is the
+# next word (`docker -c ctx compose -f x.yml exec -u root web`, `kubectl -n ns exec`).
+EXEC_VALUE_FLAGS = {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir",
+                    "--detach-keys", "--index", "-c", "--container", "--context", "-n",
+                    "--namespace", "-f", "--file", "--filename", "--kubeconfig", "-H",
+                    "--host", "--config", "-p", "--project-name", "--profile",
+                    "--project-directory", "--pod-running-timeout"}
 
 
 def ps_args_show_env(args) -> bool:
@@ -147,22 +170,58 @@ def ps_args_show_env(args) -> bool:
         for j, c in enumerate(letters):
             if c in env:
                 return True
+            last = j == len(letters) - 1
             if c in takes_value:
-                skip = j == len(letters) - 1  # value is the next word
+                if env == "E" and c in PS_DASH_MACOS_FLAG and not last:
+                    continue
+                skip = last  # value is the next word
                 break
     return False
 
 
+def skip_options(args):
+    """args from the first word that is neither an option nor an option's value."""
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            skip = arg in EXEC_VALUE_FLAGS
+        else:
+            return args[i:]
+    return []
+
+
+def exec_shows_environment(tool: str, args) -> bool:
+    """`docker exec web ps eww` and the like: args are the words after the tool. The
+    command is what follows the container, or with kubectl, what follows `--`."""
+    args = skip_options(args)
+    if args[:1] == ["compose"]:
+        args = skip_options(args[1:])
+    if args[:1] != ["exec"]:
+        return False
+    if tool == "kubectl" and "--" in args:
+        command = args[args.index("--") + 1:]
+    else:
+        command = skip_options(args[1:])[1:]  # past the options and the container
+        command = command[1:] if command[:1] == ["--"] else command
+    return bool(command) and is_command(command[0], "ps") and ps_args_show_env(command[1:])
+
+
 def ps_shows_environment(argvs) -> bool:
-    """ps as the command (`ps e`, `sudo ps e`, `ssh host ps e`), not as an argument
-    (`grep ps e`) or another tool's subcommand (`docker compose -f x ps web`)."""
+    """ps as the command (`ps e`, `sudo ps e`, `ssh host ps e`) or the command a
+    container exec runs (`docker exec web ps e`), not as an argument (`grep ps e`) or
+    another tool's subcommand (`docker compose -f x ps web`)."""
     for argv in argvs:
         lead = lead_index(argv)
         if lead == len(argv):
             continue
         wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
         for i in range(lead, len(argv)):
-            if command_name(argv[i]) in PS_OWNERS:
+            tool = command_name(argv[i])
+            if tool in PS_OWNERS:
+                if (i == lead or wrapped) and exec_shows_environment(tool, argv[i + 1:]):
+                    return True
                 break
             if (is_command(argv[i], "ps") and (i == lead or wrapped)
                     and ps_args_show_env(argv[i + 1:])):
