@@ -6,8 +6,12 @@
 
 ### Model and subagent strategy
 
-- Run review subagents (plan, spec and blind code reviews, `/simplify` reviewers) on Opus or
-  stronger, and pass `model` explicitly: subagents inherit the root model.
+- Run review subagents (plan, spec and blind code reviews, `/simplify` reviewers) on Opus, even
+  when the session runs on a stronger model such as Fable, and pass `model: "opus"` explicitly.
+- Run a subagent on a model above Opus only when the user asks for it. Always pass `model`; one
+  started without it gets Opus from `CLAUDE_CODE_SUBAGENT_MODEL`, unless its definition names one.
+- A fork always runs on the session's model. When the session is on a model above Opus, start a
+  fresh subagent with a named model instead of forking.
 - Use Haiku subagents for trivial lookups and mechanical, low-risk tasks.
 - Delegate well-specified implementation that requires moderate judgment to Sonnet subagents,
   including file edits, builds, tests, and applying established patterns across files.

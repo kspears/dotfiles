@@ -10,7 +10,8 @@ So this script receives the current file on stdin and emits the merged result:
 the keys below are enforced from the repository, everything else is left exactly
 as the machine has it. Keys deliberately NOT managed, i.e. free to drift:
 model, theme, tui, enabledPlugins, extraKnownMarketplaces,
-skipWorkflowUsageWarning, agentPushNotifEnabled.
+skipWorkflowUsageWarning, agentPushNotifEnabled, and env apart from
+CLAUDE_CODE_SUBAGENT_MODEL.
 """
 import json
 import sys
@@ -135,5 +136,14 @@ if not isinstance(current, dict):
     current = {}
 
 current.update(managed)
+
+# A subagent started without a model would otherwise run on the session's model,
+# which may be one reserved for the main session. Only this key of env is managed.
+env = current.get("env")
+if not isinstance(env, dict):
+    env = {}
+env["CLAUDE_CODE_SUBAGENT_MODEL"] = "opus"
+current["env"] = env
+
 json.dump(current, sys.stdout, indent=2)
 sys.stdout.write("\n")
