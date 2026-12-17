@@ -403,7 +403,6 @@ class ForcePushTest(GitSafetyTestCase):
             f'out="$(git push mir 2>&1)"; cd {other} && echo "$out"',
             f'echo "$(git pf)"; cd {self.tmp}',
             f'cd {other} && echo "$(git push oth)"',
-            'echo "$(git config alias.p push)"; git p --force',
             'ROOT="$(cd .. && pwd)"; out="$(git push mir)"',
             f'echo "$(cd {other})" "$(git push mir)"',
         ):

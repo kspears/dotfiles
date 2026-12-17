@@ -472,7 +472,8 @@ def check_stored_push_config(scope, push_args):
 
     Reads the config git itself would use, so a '+' refspec or mirror mode is
     caught however it got there: git config, an include file, GIT_CONFIG_GLOBAL,
-    or an edited .git/config. A push naming no remote checks every remote.
+    or an edited .git/config. A push naming no remote, or one the hook can't read,
+    checks every remote.
     """
     remote, refspecs = push_target(push_args)
     out = read_config(scope, "--get-regexp", r"^remote\..*\.(push|mirror)$")
@@ -739,9 +740,11 @@ def main() -> None:
     # command_argvs() yields the substitutions inside double quotes last, so they are
     # judged in the state after every later `cd` and `export`. A substitution runs
     # before the command around it, in a subshell of its own, so judge each one in the
-    # state at the start too. A substitution between a `cd` and a later `cd` back is
-    # judged in neither directory, and a nested one without the `cd` of the one around
-    # it: placing it exactly would mean following the shell's control flow.
+    # state at the start too. Where the shell state in between differs from both, as
+    # in `cd X && echo "$(...)"; cd -`, a substitution is never judged in the
+    # directory and environment it runs in, and a nested one is judged without the
+    # `cd` of the one around it: placing them exactly would mean following the
+    # shell's control flow.
     reset_shell_state(start)
     for inner in quoted_substitutions(cmd):
         reset_shell_state(start, aliases=False)
