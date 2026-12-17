@@ -41,8 +41,9 @@
   - For a filter, hook, gate, or parser, also replay real past inputs through the old and new
     versions when they exist, without printing any secrets they hold.
   - For a change that only takes effect live, proof before the merge is the plan, dry run,
-    validator, or a non-production environment. Never touch the live system to get it. The PR names
-    the check to run after the deploy.
+    validator, or a non-production environment. Never change the live system to get it; read-only
+    checks are fine, and are the proof for a change that is already live. The PR names the check to
+    run after the deploy.
   - For public copy, check every claim against the product. For a runbook, run the read-only steps
     and dry-run the rest.
   - When a plan or spec exists, check the result against its acceptance criteria and report any
@@ -52,8 +53,8 @@
 - Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
   broken main path), when the fixes rewrite much of the change, or when later commits call for it,
   even after the PR opens. Then run the new level's review and proof on the whole diff.
-- If the level is unchanged, review only the fixes. Give them to one independent reviewer, except
-  that at Standard you may reread small ones yourself. Stop when a round confirms no new correctness
+- If the level is unchanged, review only the fixes. Reread them yourself at Quick, and at Standard
+  when they are small; otherwise give them to one independent reviewer. Stop when a round confirms no new correctness
   or security problem, or after two rounds of fixes; anything still open then goes to the user.
 - Commits that add new work after the review are not fixes: review and prove them at the PR's level
   before the merge.
