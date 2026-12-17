@@ -10,7 +10,8 @@ diff. The global rules say what needs the user's approval. Nothing here override
 deleting files, public interfaces, and repositories the user does not own still mean asking first,
 including for a review fix.
 
-Work in this order: level, proof, reviews, fixes and rechecks, then the PR and the hand-over.
+Work in this order: level, proof, reviews, fixes and rechecks, then the PR and the hand-over. Never open
+the PR before the level's proof and reviews are done.
 
 ## 1. Pick the level
 
@@ -47,7 +48,8 @@ the review are not fixes: prove and review them at the PR's level before the mer
 ## 2. Prove it works
 
 Proof means running the change, not only reading it or passing its tests. Exercise the case it was made
-for, the failure it guards against, and the ordinary use around it that should still work.
+for, the failure it guards against, and the ordinary use around it that should still work. At Deep, a
+clean-context agent runs the proof instead of you (section 3 says how).
 
 - For a filter, hook, gate, or parser, also replay real past inputs through the old and new versions
   when they exist, without printing any secrets they hold.
@@ -64,8 +66,8 @@ for, the failure it guards against, and the ordinary use around it that should s
 An independent review is done by an agent that did not write the change and has not seen the
 conversation. Give it the quoted request (secrets redacted), the criteria, the chosen level, the diff
 range, the plan or spec path if there is one, and the evidence, and nothing else from the conversation.
-It reports bugs, design issues, and deviations from the plan, and makes no edits. At least one reviewer
-also judges whether the criteria cover the quoted request, whether the evidence proves each criterion,
+It reports bugs, design issues, and deviations from the plan, and makes no edits. Every reviewer except
+Codex, which sees only the code, also judges whether the criteria cover the quoted request, whether the evidence proves each criterion,
 and whether the level is high enough.
 
 Commit the work first. Fetch, and compare against the remote copy of the branch the PR will target
@@ -90,8 +92,7 @@ the same diff.
   - One reviewer, told to run `/code-review high <PR base>...HEAD` as part of its review.
   - Codex, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
-    It reviews the code only; the other reviewer judges the criteria and evidence. Always name the model,
-    because Codex's configured default is a faster, weaker one. The findings follow the last `codex` line
+    Always name the model, because Codex's configured default is a faster, weaker one. The findings follow the last `codex` line
     of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails,
     use a second reviewer without `/code-review` and say so in the PR.
 
@@ -113,8 +114,9 @@ raised it, into one of three outcomes:
   privacy tradeoff accepted rather than fixed, anything that could not be verified, and every correctness,
   security, privacy, data-loss, criteria, or plan-deviation finding you would reject or only partly apply.
 
-Never drop a finding silently. The author does not get the last word on a finding against its own work. List
-every declined finding that is not an escalation, with the reason, under the PR's detailed changes.
+Never drop a finding silently. The author does not get the last word on a finding of those kinds against its
+own work: rejecting one is an escalation. List every other declined finding, with the reason, under the PR's
+detailed changes.
 
 ## 5. Fix and recheck until clean
 

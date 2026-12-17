@@ -35,13 +35,19 @@ The user decides from evidence that the result meets the starting criteria, not 
 - Before opening any PR or calling work done, read and follow the `review-loop` skill, whatever the
   size of the change. It defines the review levels, the proof, the loop, and the PR sections. If the
   skill is missing, say so and ask before opening the PR.
-- The level follows the harm a mistake could do: Quick for docs and small config, Standard for code,
-  Deep for sign-in, secrets, data deletion, deploys, and the rules agents work under.
+- The level follows the harm a mistake could do, not the size of the change. Quick is for docs and
+  harmless config, Standard for code. Even a one-line change to sign-in, permissions, secrets,
+  networking, DNS, CI, data deletion, deploys, or the rules agents work under can be Deep: check the
+  skill's list.
+- Never open the PR before that level's proof and reviews are done. Proof means running the change.
+  Reviews come from an agent that did not write it, except at Quick.
 - Fix what reviews find and recheck until no correctness, security, or criteria problem is open. Never
   present work as finished while one is.
 - No review or proof overrides a rule that requires asking first, changes a live system, or sends code
   from a repository the user does not own to another company's model.
 - Hand over a table of each criterion, how it was checked, what was observed, and whether it is met.
+  Keep the quoted request and private details (names, customer data, incidents, hosts, secrets) out of
+  the PR.
 
 ## Planned Work
 

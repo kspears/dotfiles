@@ -1,5 +1,9 @@
 {{- $choices := list "home" "work" -}}
-{{- $machine := promptChoiceOnce . "machine" "Which machine type" $choices "home" -}}
+{{- $machine := get . "machine" -}}
+{{- /* Ask again if the saved type no longer exists; promptChoiceOnce would keep it. */ -}}
+{{- if not (has $machine $choices) -}}
+{{-   $machine = promptChoice "Which machine type" $choices "home" -}}
+{{- end -}}
 {{- $username := .chezmoi.username -}}
 
 sourceDir = {{ .chezmoi.sourceDir | quote }}
