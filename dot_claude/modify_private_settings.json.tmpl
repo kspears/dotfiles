@@ -138,7 +138,8 @@ if not isinstance(current, dict):
 current.update(managed)
 
 # A subagent started without a model would otherwise run on the session's model,
-# which may be one reserved for the main session. Only this key of env is managed.
+# which may be one reserved for the main session. In a session below Opus this
+# raises such a subagent to Opus. Only this key of env is managed.
 env = current.get("env")
 if not isinstance(env, dict):
     env = {}

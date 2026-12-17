@@ -6,11 +6,14 @@
 
 ### Model and subagent strategy
 
-- Run review subagents (plan, spec and blind code reviews, `/simplify` reviewers) on Opus, even
-  when the session runs on a stronger model such as Fable, and pass `model: "opus"` explicitly.
+- Run review subagents (plan, spec and blind code reviews) on Opus, even when the session runs
+  on a stronger model such as Fable, and pass `model: "opus"` explicitly. A skill such as
+  `/simplify` or `/code-review` starts its own agents without a `model`; when the session is
+  above Opus, run it inside an Opus subagent instead of in the session.
 - Run a subagent on a model above Opus only when the user asks for it. Always pass `model`. One
   started without it gets Opus from `CLAUDE_CODE_SUBAGENT_MODEL` unless its definition names a
-  model, and the built-in Plan agent always takes the session's model.
+  model. The built-in Plan agent ignores that default and takes the session's model unless
+  `model` is passed.
 - A fork always runs on the session's model. When the session is on a model above Opus, start a
   fresh subagent with a named model instead of forking.
 - Use Haiku subagents for trivial lookups and mechanical, low-risk tasks.

@@ -2,7 +2,7 @@
 """Pre-ExitPlanMode hook: require a subagent review before a plan can be presented.
 
 Workflow (see the "Plans" section of ~/.claude/CLAUDE.md): after writing a plan and before
-calling ExitPlanMode, launch a no-context Plan subagent to review it, apply the fixes,
+calling ExitPlanMode, launch a no-context Plan subagent on Opus to review it, apply the fixes,
 then add the literal marker `<!-- plan-reviewed -->` to the plan file.
 
 Identifying the session's plan file:
@@ -37,7 +37,7 @@ _PLAN_NAME = re.compile(r"\.claude/plans/([^\s\"'`)\]/]+\.md)")
 def deny(plan: str) -> None:
     _deny(
         "plan-review gate: this plan hasn't been reviewed yet. Before presenting "
-        "it, launch a no-chat-context Plan subagent with a self-contained prompt "
+        "it, launch a no-chat-context Plan subagent with model \"opus\" and a self-contained prompt "
         f"to review {plan} (point it at the plan and any reference files; ask for "
         "issues + improvements as a report, not edits). Apply the needed fixes to "
         f"the plan, append the literal line `{MARKER}` to the plan file, then call "
