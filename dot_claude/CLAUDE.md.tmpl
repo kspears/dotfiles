@@ -1,6 +1,10 @@
 # Global Claude Rules
 
+{{ if eq .machine "work" -}}
 {{ template "ai/profile.md" . }}
+{{- else -}}
+@~/AGENTS.md
+{{- end }}
 
 ## Claude Code
 
@@ -29,45 +33,13 @@
   review. The `plan-review-gate.py` hook blocks `ExitPlanMode` until that marker is present.
 {{ end }}
 
-{{ if ne .machine "work" -}}
-### Running each review level
+{{ if eq .machine "consulting" -}}
+### Reviews on this machine
 
-The Criteria, Review, and Proof section defines the levels, the proof, and the loop. Commit the work
-first. Fetch, and compare against the remote copy of the branch the PR will target (`<PR base>`, such
-as `origin/main`), so that every reviewer sees the same diff.
+- Do not send code from this machine to Codex: it may belong to a client.
 
-- **Reviewer**: a fresh subagent on Opus or stronger, with `model` set. Its prompt carries the quoted
-  request (secrets redacted), the starting criteria, the chosen level, the diff range, the plan or spec
-  path if there is one, and the evidence, and nothing else from the conversation. It reports bugs,
-  design issues, deviations from the plan, and its judgment of the criteria, evidence, and level, and
-  makes no edits. If `/code-review` cannot target the repository, it reviews the diff by hand at the
-  same depth. Running `/code-review` in the session that wrote the change is not an independent
-  review.
-- Run `/simplify` only when the diff adds a lot of new code or a new abstraction. Run it, and commit
-  its edits, before the proof and the reviews.
-- **Quick**: no subagents, `/code-review`, or `/simplify`.
-- **Standard**: run the proof yourself, then send the evidence to one reviewer, told to run
-  `/code-review medium <PR base>...HEAD` (`low` for a fix of a few lines) as part of its review.
-- **Deep**: run the `verifier` agent first, for the proof. Give it the same quoted request, the criteria,
-  the diff range (which replaces its own search for a base branch), the plan or spec path, the
-  ordinary uses to exercise, and the limits on live systems. The PR's criteria table uses its
-  results, not yours, except for checks that need a browser or simulator, which it does not have: run
-  those yourself and label them as yours. Then run these in parallel and triage the results together:
-  - One reviewer, told to run `/code-review high <PR base>...HEAD` as part of its review.
-{{- if eq .machine "home" }}
-  - Codex, in the background, with the output sent to a scratch file:
-    `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
-    It reviews the code only; the other reviewer judges the criteria and evidence. Always name the
-    model, because Codex's configured default is a faster, weaker one. The findings follow the last
-    `codex` line of the output. Never send Codex code from a repository the user does not own. There,
-    or if Codex fails, use a second reviewer without `/code-review` and say so in the PR.
-{{- else }}
-  - A second reviewer, without `/code-review`. Do not send code from this machine to Codex: it may
-    belong to a client.
-{{- end }}
-- Try to reproduce a serious finding before acting on it. If that cannot be done safely, check it
-  against the code, plan output, or documentation, and escalate it if it is still in doubt.
-{{- else -}}
+{{ end -}}
+{{ if eq .machine "work" -}}
 ### Blind review after implementation
 
 - Once implementation is complete and committed, and before running `/simplify` or `/code-review`,
@@ -75,41 +47,29 @@ as `origin/main`), so that every reviewer sees the same diff.
   diff of the changes, and the goal — nothing from the current conversation.
 - Ask it for bugs, design issues, and deviations from the plan, as a findings report rather than
   edits. Triage its findings as below, then proceed to `/simplify` → `/code-review` → PR.
-{{- end }}
 
 ### Review triage and escalation
 
-{{ if ne .machine "work" -}}
-- Sort every finding (reviewers, Codex, `verifier`, `/simplify`, CI reviewers) into one of three
-  outcomes:
-{{- else -}}
 - Sort every review finding (blind review, `/simplify`, `/code-review`, CI reviewers) into one of
   three outcomes:
-{{- end }}
   - **Fix**: mechanical and reversible. Apply it without mention.
   - **Note**: applied, but a reviewer would want to know. One line in the PR description.
   - **Escalate**: anything the "Ask for direction" rule under Autonomy and Decisions covers, a
     security or privacy tradeoff accepted rather than fixed, anything that could not be verified,
-{{ if ne .machine "work" }}    and every correctness, security, privacy, data-loss, criteria, or plan-deviation finding you
-    would reject or only partly apply.
-- Never drop a finding silently. The author does not get the last word on those findings against its
-  own work: rejecting one is an escalation. List every other declined finding, with the reason,
-  under the PR's detailed changes.
-{{ else }}    and every finding you would reject or only partly apply.
+    and every finding you would reject or only partly apply.
 - Never drop a finding silently. The author does not get the last word on a finding against its
   own work: rejecting one is an escalation.
-{{ end -}}
 - Put a `## Needs your call` section right after the PR description's opening sentences: at most
   three escalations, most important first. Each stands alone with what it is, why it matters, the options, and a
   recommendation, checked against the code before it is written. More than three means the PR is
   too big or the plan missed something; say that instead of padding the list. With nothing to
   escalate, the section reads `Nothing. Safe to review at skim depth.`, so an empty section is a
-  decision, not an omission.{{ if ne .machine "work" }} Every PR has the section, whatever its
-  review level, and a level that a reviewer later judges too low is an escalation.{{ end }}
+  decision, not an omission.
 - A diff that touches sign-in, permissions, secrets, cryptography, deletion of user data, or
   untrusted input that reaches a model gets at least one item naming that area and what to look
   at, even when every reviewer passed it.
 
+{{ end -}}
 ### Memory
 
 - Auto-memory lives in `~/.claude/projects/<slug>/memory/`, indexed by `MEMORY.md`. This is the

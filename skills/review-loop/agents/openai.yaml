@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review Loop"
+  short_description: "Prove, review, fix, and hand over finished work with evidence"
+  default_prompt: "Use $review-loop to review this finished work and hand over the evidence."

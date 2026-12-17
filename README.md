@@ -29,9 +29,12 @@ Chezmoi selects a small instruction layer from the `machine` value:
 | Profile | Behavior |
 |---|---|
 | `work` | Shared rules plus ticket branches, MR preparation, Quanata infrastructure rules, and work tooling guidance |
-| `home` / `consulting` | Shared rules plus a lightweight GitHub-oriented workflow |
+| `home` / `consulting` | Shared rules plus a GitHub workflow with criteria, sized reviews, and evidence (`skills/review-loop`) |
 
-Shared Claude and Codex instructions are rendered from `.chezmoitemplates/ai/`.
+Shared Claude and Codex instructions are rendered from `.chezmoitemplates/ai/`. On home and
+consulting machines `~/AGENTS.md` is the main file: `~/.claude/CLAUDE.md` imports it and adds only
+Claude-specific rules, so Claude loads it once. Codex cannot import files, so `~/.codex/AGENTS.md`
+is rendered from the same templates.
 Cursor keeps separate `.mdc` files because it supports scoped rules.
 
 ## AI skill catalogs
