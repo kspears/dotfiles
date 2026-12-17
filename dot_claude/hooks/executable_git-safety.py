@@ -28,7 +28,9 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, bash_command, command_argvs, command_name, read_payload  # noqa: E402
+from _hookio import (  # noqa: E402
+    allow, bash_command, command_argvs, command_name, read_payload, substitution_argvs,
+)
 from _hookio import deny as _deny  # noqa: E402
 
 GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
@@ -48,6 +50,9 @@ CONFIG_ENV = re.compile(
     r"HOME|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CEILING_DIRECTORIES"
     r"|GIT_DISCOVERY_ACROSS_FILESYSTEM|GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM|PARAMETERS"
     r"|COUNT|KEY_\d+|VALUE_\d+)")
+# Set last on every git call the hook makes: config it honours on purpose (through
+# GIT_CONFIG_GLOBAL or HOME) could otherwise point trace2 at a file or socket.
+NO_TRACE = {"GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
 
 # git global options that consume the FOLLOWING token as their argument; we skip
 # both so the real subcommand isn't misread (e.g. `git -C /path commit`).
@@ -118,6 +123,9 @@ GIT_BUILTINS = {
 MAX_ALIAS_DEPTH = 8
 # The last part of a config key; anything else (`git grep x src/`) can't be an alias.
 ALIAS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+
+# Where git looks for the ref a short name such as `topic` names.
+REF_PREFIXES = ("", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/")
 
 # git push options whose value is the next word, so it isn't read as the remote.
 PUSH_VALUE_OPTS = {"-o", "--push-option", "--receive-pack", "--exec"}
@@ -195,7 +203,7 @@ def run_git(repo: str, *args, env=None):
         res = subprocess.run(
             ["git", "-C", repo, *args],
             capture_output=True, text=True, timeout=GIT_TIMEOUT,
-            env={**own_env, **(env or {})},
+            env={**own_env, **(env or {}), **NO_TRACE},
         )
     except (subprocess.SubprocessError, OSError):
         return None
@@ -351,12 +359,14 @@ def check_force_push(flags, push_args):
             )
 
 
-def reset_shell_state(cwd: str):
-    """Start walking the command line from its beginning."""
+def reset_shell_state(cwd: str, aliases: bool = True):
+    """Start walking the command line from its beginning; `aliases` False keeps the
+    aliases already seen, which a config write has stored for good."""
     global CWD
     CWD = cwd
     SHELL_ENV.clear()
-    NEW_ALIASES.clear()
+    if aliases:
+        NEW_ALIASES.clear()
 
 
 def track_shell_state(argv):
@@ -421,16 +431,30 @@ def push_target(push_args):
     return (positional[0] if positional else repo), positional[1:]
 
 
-def stored_refspec_applies(stored: str, refspecs) -> bool:
+@functools.lru_cache(maxsize=None)
+def local_refs(scope) -> frozenset:
+    """Full names of the local refs where the command reads config."""
+    cwd, opts, env = scope
+    out = run_git(cwd, *opts, "for-each-ref", "--format=%(refname)", env=dict(env))
+    return frozenset((out or "").splitlines())
+
+
+def stored_refspec_applies(stored: str, refspecs, refs) -> bool:
     """True if git uses the configured push refspec `stored` for a push naming
-    `refspecs`: always when there are none, else only for one without a destination
-    (`topic`), which takes the destination and the '+' of a stored refspec whose
-    source is a full ref name (`refs/heads/topic`, not `topic` or `HEAD`) matching it."""
-    source = stored.strip().lstrip("+").partition(":")[0]
-    return not refspecs or source.startswith("refs/") and any(
-        fnmatch.fnmatchcase(prefix + ref, source)
+    `refspecs`: always when there are none. Otherwise only for a refspec without a
+    destination (`topic`) that names a local ref in `refs` (so never HEAD), when
+    the stored refspec has a destination and its source matches that ref's full
+    name. git's refspecs know one wildcard, `*`."""
+    if not refspecs:
+        return True
+    source, _, dest = stored.strip().lstrip("+").partition(":")
+    if not dest:
+        return False
+    pattern = re.compile(re.escape(source).replace(r"\*", ".*"), re.S)
+    return any(
+        pattern.fullmatch(prefix + ref)
         for ref in refspecs if ":" not in ref
-        for prefix in ("", "refs/", "refs/heads/", "refs/tags/")
+        for prefix in REF_PREFIXES if prefix + ref in refs
     )
 
 
@@ -447,7 +471,8 @@ def check_stored_push_config(scope, push_args):
         key, sep, value = line.partition(" ")
         if remote is not None and key[len("remote."):key.rfind(".")] != remote:
             continue
-        if PUSH_KEY.fullmatch(key) and not stored_refspec_applies(value, refspecs):
+        if PUSH_KEY.fullmatch(key) and not stored_refspec_applies(
+                value, refspecs, local_refs(scope) if refspecs else frozenset()):
             continue
         if forces_push(key, value if sep else None):  # a bare `mirror` line is true
             deny(
@@ -462,15 +487,19 @@ def check_alias_call(sub, sub_args, global_opts, scope, depth):
     `git -c alias.p=push p --force` is a force-push."""
     if not ALIAS_NAME.fullmatch(sub):
         return  # not a valid config key, so git can't have an alias by that name
-    value = NEW_ALIASES.get(sub.lower()) or read_config(scope, "--get", f"alias.{sub}")
-    if not value:
+    # Both the value set earlier in this command line and the one git reads now:
+    # the earlier write may have gone to another file or repo.
+    values = [v for v in dict.fromkeys((
+        NEW_ALIASES.get(sub.lower()), read_config(scope, "--get", f"alias.{sub}"))) if v]
+    if not values:
         return
     if depth >= MAX_ALIAS_DEPTH:
         deny(f"git alias {sub!r} expands through too many aliases to check; run it "
              "yourself in a terminal.")
     env = [f"{k}={v}" for k, v in scope[2]]
-    for argv in alias_argvs(value, [*env, "git", *global_opts], sub_args):
-        check_argv(argv, depth + 1)
+    for value in values:
+        for argv in alias_argvs(value, [*env, "git", *global_opts], sub_args):
+            check_argv(argv, depth + 1)
 
 
 def alias_argvs(value: str, prefix, call_args=()):
@@ -697,7 +726,14 @@ def main() -> None:
     # no extra git calls. Unbalanced quotes still get the push checks on a
     # best-effort split, but not the destructive-command checks, which fail open
     # on unparseable input as before.
+    # command_argvs() yields the substitutions inside double quotes last, so they are
+    # judged in the state after every later `cd` and `export`. A substitution runs
+    # before the command around it, so judge them in the state at the start too.
     reset_shell_state(start)
+    for argv in substitution_argvs(cmd, fallback=False):
+        track_shell_state(argv)
+        check_argv(argv)
+    reset_shell_state(start, aliases=False)
     try:
         for argv in command_argvs(cmd, fallback=False):
             track_shell_state(argv)

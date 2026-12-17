@@ -106,16 +106,17 @@ def _runs_commands(argv) -> bool:
 # characters that open or close something.
 _IN_CODE = re.compile(
     r"""\\.|'[^']*'|(?<![^\s;&|()])\#[^\n]*|<<<"""
-    r"""|<<-?[ \t]*(?P<q>["']?)(?P<heredoc>[A-Za-z_]\w*)(?P=q)|["()`\n]""", re.S)
+    r"""|<<-?[ \t]*\\?(?P<q>["']?)(?P<heredoc>[A-Za-z_][\w-]*)(?P=q)|["()`\n]""", re.S)
 _IN_QUOTES = re.compile(r'\\.|\$\(|["`]', re.S)
 
 
 def _heredoc_end(cmd: str, pos: int, delimiter: str) -> int:
-    """Where the first line at or after pos that holds only delimiter ends, or -1."""
+    """Where the first line at or after pos that is delimiter ends, or -1. Leading
+    tabs are dropped, as `<<-` does."""
     while pos < len(cmd):
         end = cmd.find("\n", pos)
         end = len(cmd) if end < 0 else end
-        if cmd[pos:end].strip() == delimiter:
+        if cmd[pos:end].lstrip("\t") == delimiter:
             return end
         pos = end + 1
     return -1
@@ -175,6 +176,12 @@ def command_argvs(cmd: str, fallback: bool = True):
     of the substitutions inside its double quotes. A substitution that can't be parsed
     is skipped when `fallback` is False."""
     yield from _plain_argvs(cmd, fallback)
+    yield from substitution_argvs(cmd, fallback)
+
+
+def substitution_argvs(cmd: str, fallback: bool = True):
+    """The argvs of the substitutions inside cmd's double quotes: the part of
+    command_argvs() that quoted_substitutions() finds."""
     for inner in quoted_substitutions(cmd):
         try:
             yield from _plain_argvs(inner, fallback)

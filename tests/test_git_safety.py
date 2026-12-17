@@ -272,6 +272,10 @@ class ForcePushTest(GitSafetyTestCase):
 
         git(self.feature, "config", "remote.origin.push", "+refs/heads/main:refs/heads/main")
         self.assertDenied("git push origin", mentions="remote.origin.push")
+        # A refspec naming no local ref pushes nothing.
+        self.assertAllowed("git push origin main")
+        git(self.feature, "commit", "-q", "--allow-empty", "-m", "seed")
+        git(self.feature, "branch", "main")
         self.assertDenied("git push --repo=origin", mentions="remote.origin.push")
         # A refspec without a destination takes it, and the '+', from the stored one.
         self.assertDenied("git push origin main", mentions="remote.origin.push")
@@ -287,6 +291,7 @@ class ForcePushTest(GitSafetyTestCase):
         git(self.feature, "remote", "add", "origin", remote)
         git(self.feature, "commit", "-q", "--allow-empty", "-m", "base")
         git(self.feature, "branch", "topic")
+        git(self.feature, "update-ref", "refs/remotes/backup/topic", "topic")
         git(self.feature, "commit", "-q", "--allow-empty", "-m", "remote is ahead")
         for stored, refspec, forces in (
             ("+refs/heads/topic:refs/heads/main", "topic", True),
@@ -297,6 +302,12 @@ class ForcePushTest(GitSafetyTestCase):
             ("refs/heads/topic:refs/heads/main", "topic", False),
             ("+topic:main", "topic", False),
             ("+HEAD:refs/heads/main", "HEAD", False),
+            ("+refs/heads/*:refs/heads/main*", "HEAD", False),
+            ("+refs/tags/*:refs/heads/main*", "topic", False),
+            ("+refs/heads/topic", "topic", False),
+            ("+refs/heads/[t]opic:refs/heads/main", "topic", False),
+            ("+refs/remotes/backup/*:refs/heads/main*", "backup/topic", True),
+            ("+refs/heads/*:refs/heads/main*", "missing", False),
         ):
             with self.subTest(stored=stored, refspec=refspec):
                 for dst in ("main", "maintopic"):
@@ -317,6 +328,10 @@ class ForcePushTest(GitSafetyTestCase):
         write(self.tmp, "bin/git", f"#!/bin/sh\necho ran > {marker}\n")
         os.chmod(os.path.join(self.tmp, "bin/git"), 0o755)
         fake = os.path.join(self.tmp, "bin")
+        trace = f"[trace2]\n\tnormalTarget = {marker}\n\teventTarget = {marker}\n"
+        write(self.tmp, "trace.cfg", trace)
+        write(self.tmp, ".gitconfig", trace)
+        trace_cfg = os.path.join(self.tmp, "trace.cfg")
         for command in (
             f"PATH={fake} git push origin",
             f"PATH={fake}:/usr/bin git push origin",
@@ -324,6 +339,8 @@ class ForcePushTest(GitSafetyTestCase):
             f"env PATH={fake} git push origin",
             f"PATH={fake} git some-alias",
             f"GIT_TRACE={marker} git push origin",
+            f"GIT_CONFIG_GLOBAL={trace_cfg} git push origin",
+            f"HOME={self.tmp} git push origin",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
@@ -358,6 +375,33 @@ class ForcePushTest(GitSafetyTestCase):
                 self.assertDenied(command)
         self.assertAllowed("git config alias.p push && git p origin main")
         self.assertAllowed("git config alias.st status && git st")
+
+    def test_alias_written_elsewhere_does_not_hide_a_stored_one(self):
+        other = make_repo(self.tmp, "other")
+        git(self.feature, "config", "alias.p", "push --force")
+        for command in (
+            "git config --file /dev/null alias.p push && git p",
+            "git config --global alias.p push && git p",
+            f"git -C {other} config alias.p push && git p",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+
+    def test_substitutions_are_judged_where_they_run(self):
+        other = make_repo(self.tmp, "other")
+        git(self.feature, "config", "remote.mir.mirror", "true")
+        git(self.feature, "config", "alias.pf", "push --force")
+        git(other, "config", "remote.oth.mirror", "true")
+        for command in (
+            f'echo "$(git push mir)"; cd {self.tmp}',
+            f'out="$(git push mir 2>&1)"; cd {other} && echo "$out"',
+            f'echo "$(git pf)"; cd {self.tmp}',
+            f'cd {other} && echo "$(git push oth)"',
+            'echo "$(git config alias.p push)"; git p --force',
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+        self.assertAllowed(f'x="$(cd {other} && pwd)"; git push oth')
 
     def test_substitutions_in_double_quotes_are_checked(self):
         for command in (
@@ -417,7 +461,8 @@ class ForcePushTest(GitSafetyTestCase):
 
     def test_stored_config_is_read_after_cd_and_export(self):
         other = os.path.join(self.tmp, "other")
-        git(self.tmp, "init", "-q", other)
+        git(self.tmp, "init", "-q", "-b", "main", other)
+        git(other, "commit", "-q", "--allow-empty", "-m", "seed")
         git(other, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*")
         cfg = os.path.join(self.tmp, "mirror.cfg")
         write(self.tmp, "mirror.cfg", '[remote "origin"]\n\tmirror = true\n')
