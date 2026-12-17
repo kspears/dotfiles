@@ -5,6 +5,7 @@ file never contains a string a secret scanner, or the hook itself, would flag.
 """
 import json
 import os
+import time
 import unittest
 
 from hookrun import run_hook
@@ -21,6 +22,11 @@ PEM = (
     "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n"
     "ZmFrZS1rZXktbWF0ZXJpYWw=\n"
     "-----END OPENSSH " + "PRIVATE KEY-----"
+)
+PGP = (
+    "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\n\n"
+    "bGlrZS1hLXBncC1rZXk=\n"
+    "-----END PGP " + "PRIVATE KEY BLOCK-----"
 )
 
 
@@ -64,6 +70,7 @@ class RedactSecretsTest(unittest.TestCase):
             ("github oauth", GITHUB_OAUTH),
             ("aws access key", AWS_KEY),
             ("pem private key", PEM),
+            ("pgp private key block", PGP),
         ]
         for label, secret in cases:
             with self.subTest(label):
@@ -165,6 +172,20 @@ class RedactSecretsTest(unittest.TestCase):
             with self.subTest(path=os.path.basename(path)), open(path) as f:
                 res = run_hook(HOOK, post(bash_response(f.read())))
                 self.assertTrue(res.allowed, res.stdout[:300])
+
+    def test_pem_blocks_are_each_replaced(self):
+        new = self.replacement(bash_response(f"a\n{PEM}\nb\n{PEM}\nc"))
+        self.assertEqual(new["stdout"], f"a\n{REDACTED}\nb\n{REDACTED}\nc")
+
+    def test_many_unterminated_pem_headers_finish_quickly(self):
+        # grep output for key headers: a BEGIN on every line and no END. The hook
+        # must finish well inside its timeout, or the output goes through as is.
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        lines = "".join(f"src/f{i}.txt:{header}\n" for i in range(20000))
+        start = time.monotonic()
+        new = self.replacement(bash_response(lines + f"tail {AWS_KEY}"))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(new["stdout"], lines + f"tail {REDACTED}")
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_name": "Bash"}):

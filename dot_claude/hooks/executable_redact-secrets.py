@@ -53,10 +53,27 @@ SHAPE_PATTERNS = [
     re.compile(r"\bghp_[A-Za-z0-9]{36}\b"),                  # GitHub PAT
     re.compile(r"\bgho_[A-Za-z0-9]{36}\b"),                  # GitHub OAuth
     re.compile(r"\bAKIA[A-Z0-9]{16}\b"),                     # AWS access key
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-    ),  # PEM-encoded private keys (SSH, PGP, etc.)
 ]
+
+# PEM private keys (RSA, OpenSSH, PKCS#8, ...) and PGP private key blocks.
+PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+
+
+def redact_pem(text: str) -> tuple[str, int]:
+    """Replace each BEGIN...END private key block with REDACTED.
+
+    Linear, unlike a single `BEGIN[\\s\\S]*?END` regex, which rescans to the end of
+    the text from every BEGIN without an END: grep output with thousands of BEGIN
+    lines took long enough for the hook to time out, which lets the output through.
+    Once a BEGIN has no END after it, no later BEGIN does either.
+    """
+    out, pos, n = [], 0, 0
+    while (begin := PEM_BEGIN.search(text, pos)) and (end := PEM_END.search(text, begin.end())):
+        out += [text[pos:begin.start()], REDACTED]
+        pos, n = end.end(), n + 1
+    out.append(text[pos:])
+    return "".join(out), n
 
 
 def redact_text(text: str) -> tuple[str, bool]:
@@ -65,7 +82,8 @@ def redact_text(text: str) -> tuple[str, bool]:
         return text, False
     text, n_env = ENV_ASSIGN.subn(rf"\1\2{REDACTED}", text)
     text, n_url = URL_PASSWORD.subn(rf"\1{REDACTED}\3", text)
-    changed = bool(n_env or n_url)
+    text, n_pem = redact_pem(text)
+    changed = bool(n_env or n_url or n_pem)
 
     for pat in SHAPE_PATTERNS:
         text, n = pat.subn(REDACTED, text)
