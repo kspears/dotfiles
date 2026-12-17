@@ -6,11 +6,16 @@ known secret-dumping patterns, returns a permissionDecision=deny payload with
 a short reason hinting at a safer alternative. Otherwise exits 0 silently so
 the tool call proceeds.
 
+Scope: this is a seatbelt against accidental or careless dumps, not a sandbox.
+It matches the plain, literal forms of each command. Spellings built to evade it
+(globs or variables standing in for a name, `$(printf ...)`, another language's
+runtime) are out of scope: catching them by reading the command as text does not
+converge, and blocking every glob broke ordinary commands such as `ls *`. Output
+that does reach the transcript still passes through redact-secrets.py.
+
 A single-line command can be hundreds of KB, so every matcher does work linear
-in its length (glob expansion has fixed caps): a hook that times out lets the
-command through.
+in its length: a hook that times out lets the command through.
 """
-import fnmatch
 import os
 import re
 import shlex
@@ -163,113 +168,19 @@ def ps_shows_environment(argvs) -> bool:
     return False
 
 
-# --- /proc/<pid>/environ (text-based) -----------------------------------------------
-# Independent linear tests instead of one `/proc/.*environ` regex, which backtracks
-# from every /proc/ on a long line. Denied when a path ends in /environ, or when the
-# command mentions /proc (literally or by a glob such as /pr[o]c) and names environ
-# outright (`cd /proc/self && cat environ`, `f=environ`), through a glob or brace
-# pattern that expands to it (`env*`, `e?viron`, `[^x]nviron`, `env{iron,}`), or
-# through a variable in a /proc path's last part (`/proc/1/${e}iron`).
+# --- /proc/<pid>/environ (text-based, literal) ------------------------------------
+# Catches the plain forms: a path ending in /environ (`cat /proc/1/environ`), or /proc
+# and the word environ in one command (`cd /proc/self && cat environ`). Spellings
+# built to hide the name, such as globs (`cat /proc/1/env*`) or variables, are out of
+# scope (see the module docstring). Two independent searches instead of one
+# `/proc/.*environ` regex, which backtracks from every /proc/ on a long line.
 PROC = re.compile(r"/proc(?![\w.-])")
 PATH_ENVIRON = re.compile(r"/environ(?![\w.-])")  # not src/environ.py
 ENVIRON_WORD = re.compile(r"(?<![\w.])environ\b")  # not os.environ
-GLOB = re.compile(r"[*?\[{]")
-WORD_SEP = re.compile(r"[\s;&|()<>'\"`]+")
-ALT_WORD_SEP = re.compile(r"[\s;&<>'\"`]+")  # keeps zsh/ksh (a|b) groups whole
-EXTGLOB = re.compile(r"[@+!]\(")  # ksh/bash extglob @( +( !( : treated as a plain group
-# What a glob matches beyond its literal characters: a bracket class (no nested
-# '[', so each scan stops at the next one), a stray '[', '*' and '?'.
-GLOB_SYNTAX = re.compile(r"\[[!^]?\]?[^\]\[]*\]|[*?\[]")
-BRACE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-SEQUENCE = re.compile(r"\{([^{}.]*)\.\.([^{}.]*)(?:\.\.[^{}.]*)?\}")
-POSIX_CLASS = re.compile(r"\[:(\w+):\]")
-POSIX_RANGES = {"digit": "0-9", "xdigit": "0-9A-Fa-f", "upper": "A-Z",
-                "space": " ", "blank": " ", "punct": "#", "cntrl": "\x01"}
-MAX_GLOB_LEN = 256
-MAX_EXPANSIONS = 64
-MAX_PATTERNS = 256
-
-
-def _sequence(m) -> str:
-    lo, hi = m.group(1), m.group(2)
-    if len(lo) == 1 and len(hi) == 1:
-        return "[%s-%s]" % tuple(sorted((lo, hi)))
-    return "*"
-
-
-def expansions(word: str, target: str):
-    """Brace expansions of word whose literal characters all occur in target (the
-    only ones that can match it), as fnmatch patterns. None when the word is too
-    large to judge within the caps.
-
-    Over-approximates what the shell can do: matching ignores case (nocaseglob),
-    and {a..z} sequences, [[:alpha:]] classes, [^...] negation, zsh (a|b) groups
-    and extglob +(a) are rewritten into forms fnmatch knows; a group may also
-    match nothing, and !(a) matches anything.
-    """
-    if len(word) > MAX_GLOB_LEN and ("{" in word or "(" in word):
-        return None
-    p = SEQUENCE.sub(_sequence, word.lower())
-    p = POSIX_CLASS.sub(lambda m: POSIX_RANGES.get(m.group(1), "a-z"), p)
-    p = p.replace("!(", "*(")
-    p = EXTGLOB.sub("(", p).replace("(", "{").replace("|", ",").replace(")", ",}")
-    found, todo, produced = [], [p], 0
-    while todo:
-        p = todo.pop()
-        m = BRACE.search(p)
-        if m is None:
-            if set(GLOB_SYNTAX.sub("", p)) <= set(target):
-                if len(p) > MAX_GLOB_LEN:
-                    return None
-                found.append(p.replace("[^", "[!"))
-            continue
-        alts = m.group(1).split(",")
-        produced += len(alts)
-        if produced > MAX_EXPANSIONS:
-            return None
-        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in alts)
-    return found
-
-
-def glob_matches(words, target: str, oversize: bool) -> bool:
-    """True if any glob word can expand to target; `oversize` answers for words
-    past the caps."""
-    patterns = set()
-    for word in words:
-        found = expansions(word, target)
-        if found is None:  # too large to expand
-            if oversize:
-                return True
-            continue
-        patterns.update(found)
-        if len(patterns) > MAX_PATTERNS:  # too many to fnmatch
-            if oversize:
-                return True
-            break
-    return any(fnmatch.fnmatchcase(target, p) for p in patterns)
 
 
 def reads_proc_environ(text: str) -> bool:
-    if PATH_ENVIRON.search(text):
-        return True
-    # Splitting is the costly part on a long command: skip it when no word can
-    # hold a glob, a group or a variable.
-    words = WORD_SEP.split(text) if GLOB.search(text) or "$" in text else []
-    globs = [w for w in words if GLOB.search(w)]
-    if "(" in text:
-        globs += [w for w in ALT_WORD_SEP.split(text) if "(" in w and ")" in w]
-    parts = (part for w in globs for part in w.split("/") if GLOB.search(part))
-    if not PROC.search(text) and not glob_matches(parts, "proc", oversize=False):
-        return False
-    return (
-        bool(ENVIRON_WORD.search(text))
-        or any(
-            "$" in last and last != "$"  # a bare "$" is the start of $(...)
-            for w in words if "$" in w and PROC.search(w)
-            for last in [w.rsplit("/", 1)[-1]]
-        )
-        or glob_matches((w.rsplit("/", 1)[-1] for w in globs), "environ", oversize=True)
-    )
+    return bool(PATH_ENVIRON.search(text) or (PROC.search(text) and ENVIRON_WORD.search(text)))
 
 
 KUBECTL_REASON = (
