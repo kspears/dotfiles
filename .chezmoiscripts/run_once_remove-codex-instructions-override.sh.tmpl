@@ -1,0 +1,17 @@
+#!/bin/bash
+{{ if ne .machine "work" -}}
+# Codex loads ~/.codex/AGENTS.md on its own. A model_instructions_file setting that points
+# at the same rules loads them twice and replaces Codex's built-in instructions, so drop it.
+# ~/.codex/config.toml is machine-local; only this one line is touched.
+set -e
+
+config="$HOME/.codex/config.toml"
+[ -f "$config" ] || exit 0
+pattern='^model_instructions_file *= *"[^"]+/(\.codex/AGENTS\.md|\.agents/[^"]+)" *$'
+grep -qE "$pattern" "$config" || exit 0
+
+tmp=$(mktemp)
+grep -vE "$pattern" "$config" > "$tmp" || [ $? -eq 1 ] # 1: no other lines
+cat "$tmp" > "$config"
+rm -f "$tmp"
+{{ end -}}
