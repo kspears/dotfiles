@@ -10,7 +10,8 @@ the rest): the docs warn that a replacement in another shape can let the origina
 through.
 
 Output too large to show inline is saved to a tool-results file before this hook
-runs, and Claude is given its path. That file is redacted in place too.
+runs, and Claude is given its path. That file is redacted in place too (see
+redact_saved_output for what that relies on).
 
 What this does not cover:
 - A command that fails (most non-zero exits) runs PostToolUseFailure, not
@@ -31,11 +32,15 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
+# Largest saved output this hook rewrites. Claude Code caps a saved Bash output at
+# 64 MiB; reading one takes about 5 s here, well inside the hook timeout.
+MAX_SAVED_BYTES = 64 * 1024 * 1024
 
 # NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`
 # may have spaces or tabs around it, as in an INI file such as ~/.aws/credentials,
@@ -56,9 +61,9 @@ URL_PASSWORD = re.compile(
 # or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
 # an upper-case name counts unbraced, so a literal such as `$k9fake` is redacted.
 REFERENCE = re.compile(r"\$\(.*|\$[A-Z_][A-Z0-9_]*|\$\{\w+\}|<[^\s<>]*>")
-# Code, when the `=` has spaces around it: a call or subscript such as
-# `PUSH_KEY = re.compile(...)` or `API_KEY = os.environ["X"]`. Without the spaces it
-# is read as a literal, since a generated password can hold `(` or `[`.
+# Code, when the `=` has a space or tab on either side: a call or subscript such as
+# `PUSH_KEY = re.compile(...)` or `API_KEY = os.environ["X"]`. With a bare `=` it is
+# read as a literal, since a generated password can hold `(` or `[`.
 CODE = re.compile(r"[\w.]*[(\[]")
 
 # Known opaque secret shapes — match-and-replace the full token.
@@ -147,28 +152,39 @@ def walk_redact(node):
 def redact_saved_output(resp) -> None:
     """Redact the tool-results file a large output was saved to, in place.
 
-    Only a file directly in a `tool-results` folder under the Claude config folder is
-    touched, so a path in a forged response can't make this rewrite anything else.
+    Relies on how Claude Code saves large output, which its docs don't describe: the
+    `persistedOutputPath` field, and files in `<config>/projects/.../tool-results/`.
+    Only a file at such a path is rewritten. Anything unexpected leaves the file as it
+    is: the inline output is still redacted afterwards.
     """
     path = resp.get("persistedOutputPath") if isinstance(resp, dict) else None
     if not isinstance(path, str) or not path:
         return
-    real = os.path.realpath(os.path.expanduser(path))
-    root = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
-    if (not real.startswith(root + os.sep) or not os.path.isfile(real)
-            or os.path.basename(os.path.dirname(real)) != "tool-results"):
-        return
     try:
-        with open(real, encoding="utf-8", errors="surrogateescape") as f:
+        real = os.path.realpath(os.path.expanduser(path))
+        root = os.path.realpath(os.path.expanduser(
+            os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+        if (not real.startswith(os.path.join(root, "projects", ""))
+                or os.path.basename(os.path.dirname(real)) != "tool-results"
+                or not os.path.isfile(real) or os.path.getsize(real) > MAX_SAVED_BYTES):
+            return
+        # newline="" and surrogateescape keep every byte that isn't redacted.
+        with open(real, encoding="utf-8", errors="surrogateescape", newline="") as f:
             text, changed = redact_text(f.read())
         if not changed:
             return
-        tmp = real + ".redacting"
-        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.write(text)
-        os.replace(tmp, real)
-    except OSError:
-        return  # fail open: the inline output is still redacted below
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".redacting-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape",
+                           newline="") as f:
+                f.write(text)
+            os.chmod(tmp, os.stat(real).st_mode & 0o777)
+            os.replace(tmp, real)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except Exception:  # noqa: BLE001 - fail open, never lose the inline redaction
+        return
 
 
 def main() -> None:

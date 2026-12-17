@@ -138,8 +138,11 @@ PS_LONG_ARG = {"--sort", "--format", "--cols", "--columns", "--width", "--lines"
 # Tools with their own `ps` subcommand (`docker compose ps web`).
 PS_OWNERS = {"docker", "podman", "compose", "docker-compose", "podman-compose",
              "nerdctl", "container", "crictl", "ctr", "pm2", "lxc", "incus"}
-# Tools whose `exec` runs a command in a container (`docker exec web ps e`).
-EXEC_TOOLS = {"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl"}
+# Tools whose `exec` runs a command in a container (`docker exec web ps e`), and those
+# among them that take options after the container and run what follows `--`.
+EXEC_TOOLS = {"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl",
+              "container", "crictl", "lxc", "incus"}
+EXEC_AFTER_DASHES = {"kubectl", "lxc", "incus"}
 # Options of those tools and their `exec` subcommands whose value is the next word
 # (`docker -c ctx compose -f x.yml exec -u root web`, `kubectl --cluster c exec`).
 EXEC_VALUE_FLAGS = KUBECTL_VALUE_FLAGS | {
@@ -147,6 +150,7 @@ EXEC_VALUE_FLAGS = KUBECTL_VALUE_FLAGS | {
     "--index", "--file", "-H", "--host", "--config", "-p", "--project-name", "--profile",
     "--project-directory", "--pod-running-timeout", "-l", "--log-level", "--tlscacert",
     "--tlscert", "--tlskey", "--ansi", "--connection", "--url", "--identity",
+    "--progress", "--parallel",
 }
 # Short options among those, which end a cluster such as `-itu root`.
 EXEC_SHORT_VALUE = {f[1] for f in EXEC_VALUE_FLAGS if len(f) == 2}
@@ -207,11 +211,11 @@ def exec_shows_environment(tool: str, args) -> bool:
         args = skip_options(args[1:])
     if args[:1] != ["exec"]:
         return False
-    if tool == "kubectl" and "--" in args:
+    if tool in EXEC_AFTER_DASHES and "--" in args:
         command = args[args.index("--") + 1:]
     else:
         command = skip_options(args[1:])[1:]  # past the options and the container
-        if tool == "kubectl":
+        if tool in EXEC_AFTER_DASHES:
             command = skip_options(command)  # `kubectl exec pod -c app ps e`
         command = command[1:] if command[:1] == ["--"] else command
     return bool(command) and ps_shows_environment([command])

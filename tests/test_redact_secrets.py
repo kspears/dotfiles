@@ -139,23 +139,27 @@ class RedactSecretsTest(unittest.TestCase):
             folder = os.path.join(config, "projects", "p", "s", "tool-results")
             os.makedirs(folder)
             saved = os.path.join(folder, "out.txt")
-            with open(saved, "w") as f:
-                f.write("head\n" + "filler\n" * 5000 + "tail " + AWS_KEY + "\n")
+            with open(saved, "wb") as f:
+                f.write(b"head\r\n\xff\xfe\n" + b"filler\n" * 5000
+                        + b"tail " + AWS_KEY.encode() + b"\n")
+            os.chmod(saved, 0o600)
             response = {**bash_response("head\nfiller\n"), "persistedOutputPath": saved,
                         "persistedOutputSize": "1"}
             res = run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
             self.assertTrue(res.allowed, res.stdout)  # the preview itself was clean
-            with open(saved) as f:
-                text = f.read()
-            self.assertNotIn(AWS_KEY, text)
-            self.assertTrue(text.endswith("tail " + REDACTED + "\n"))
+            with open(saved, "rb") as f:
+                data = f.read()
+            # Only the secret changes: line endings and undecodable bytes are kept.
+            self.assertEqual(data, b"head\r\n\xff\xfe\n" + b"filler\n" * 5000
+                             + b"tail " + REDACTED.encode() + b"\n")
+            self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
             self.assertEqual(os.listdir(folder), ["out.txt"])
 
     def test_only_saved_outputs_are_rewritten(self):
         with tempfile.TemporaryDirectory() as config, tempfile.TemporaryDirectory() as other:
             outside = os.path.join(other, "tool-results")
             os.makedirs(outside)
-            inside_wrong = os.path.join(config, "notes")
+            inside_wrong = os.path.join(config, "hooks", "tool-results")
             os.makedirs(inside_wrong)
             for folder in (outside, inside_wrong):
                 path = os.path.join(folder, "x.txt")
