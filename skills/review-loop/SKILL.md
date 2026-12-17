@@ -69,7 +69,8 @@ also judges whether the criteria cover the quoted request, whether the evidence 
 and whether the level is high enough.
 
 Commit the work first. Fetch, and compare against the remote copy of the branch the PR will target
-(`<PR base>`, such as `origin/main`), so that every reviewer sees the same diff.
+(`<PR base>`, such as `origin/main`, or the local branch if there is no remote), so that every reviewer sees
+the same diff.
 
 ### In Claude Code
 
@@ -91,9 +92,8 @@ Commit the work first. Fetch, and compare against the remote copy of the branch 
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
     It reviews the code only; the other reviewer judges the criteria and evidence. Always name the model,
     because Codex's configured default is a faster, weaker one. The findings follow the last `codex` line
-    of the output. Never send Codex code from a repository the user does not own, or from a machine whose
-    global rules forbid it. There, or if Codex fails, use a second reviewer without `/code-review` and say
-    so in the PR.
+    of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails,
+    use a second reviewer without `/code-review` and say so in the PR.
 
 ### In any other agent
 
