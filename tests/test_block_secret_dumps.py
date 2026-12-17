@@ -64,6 +64,8 @@ DENIED = [
     ("echo https://x/#a; ps eww", "`ps e`"),
     ("watch -n 5 ps e", "`ps e`"),
     ("kubectl get -n x secret 2>/dev/null -o yaml", "kubectl get secret"),
+    ('echo "$(ps eww)"', "`ps e`"),
+    ('OUT="`ps auxe`"', "`ps e`"),
     ("echo $(kubectl -n prod get secret db -o yaml)", "kubectl get secret"),
     ("(kubectl -n prod get secret db -o yaml)", "kubectl get secret"),
     # environ written out; spellings that hide the name are out of scope (see the
@@ -140,6 +142,12 @@ ALLOWED = [
     "git commit -m \"Fix ps output in the exporter\"",
     "gh pr create --title \"Bump ps version\"",
     "echo \"the ps are here\"",
+    # Substitutions in double quotes run; single-quoted text and comments don't.
+    "echo '$(ps eww)'",
+    "echo '\"$(ps eww)\"'",
+    "echo \"\\$(ps eww)\"",
+    "echo \"$(ps aux | grep app)\"",
+    "git commit -m \"$(cat <<'EOF'\nDon't run `ps eww` here\nEOF\n)\"",
     "kubectl -n secrets get pods -o yaml",
     "kubectl get pods -n secret -o json",
     "kubectl get pods -o json && echo secret",
