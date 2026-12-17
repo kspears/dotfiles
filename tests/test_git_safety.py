@@ -281,6 +281,9 @@ class ForcePushTest(GitSafetyTestCase):
         self.assertDenied("git push origin main", mentions="remote.origin.push")
         self.assertDenied("git push origin refs/heads/main", mentions="remote.origin.push")
         self.assertDenied("git push origin feat/x main", mentions="remote.origin.push")
+        self.assertDenied('git push origin "$(git branch --show-current)"',
+                          mentions="remote.origin.push")
+        self.assertDenied('b=main; git push origin "$b"', mentions="remote.origin.push")
         self.assertAllowed("git push origin feat/x")
         self.assertAllowed("git push origin HEAD")
         self.assertAllowed("git push origin main:main")
@@ -398,6 +401,8 @@ class ForcePushTest(GitSafetyTestCase):
             f'echo "$(git pf)"; cd {self.tmp}',
             f'cd {other} && echo "$(git push oth)"',
             'echo "$(git config alias.p push)"; git p --force',
+            'ROOT="$(cd .. && pwd)"; out="$(git push mir)"',
+            f'echo "$(cd {other})" "$(git push mir)"',
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
@@ -417,6 +422,8 @@ class ForcePushTest(GitSafetyTestCase):
             "bash -c 'echo \"$(git push -f)\"'",
             "git -c alias.p='!echo \"$(git push -f)\"' p",
             "cat <<'EOF'\nit's fine, isn't it\nEOF\necho \"$(git push -f)\"",
+            "cat <<EOF.x\nhi\nEOF.x\necho \"$(git push -f)\"",
+            "cat <<E\\OF\nhi\nEOF\necho \"$(git push -f)\"",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="force-push")
@@ -589,6 +596,16 @@ class LongCommandTest(GitSafetyTestCase):
                 res = self.hook(filler)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertLess(time.monotonic() - started, 10)
+
+
+class AliasBudgetTest(GitSafetyTestCase):
+    def test_aliases_that_multiply_are_denied_quickly(self):
+        calls = "; ".join(["git a{n}"] * 9)
+        defs = " && ".join(
+            f"git config alias.a{n} '!{calls.format(n=n + 1)}'" for n in range(1, 8))
+        started = time.monotonic()
+        self.assertDenied(f"{defs} && git a1", mentions="too many aliases")
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class FailOpenTest(GitSafetyTestCase):

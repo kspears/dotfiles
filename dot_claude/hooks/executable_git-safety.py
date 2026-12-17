@@ -29,7 +29,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    allow, bash_command, command_argvs, command_name, read_payload, substitution_argvs,
+    allow, bash_command, command_argvs, command_name, quoted_substitutions, read_payload,
 )
 from _hookio import deny as _deny  # noqa: E402
 
@@ -121,6 +121,10 @@ GIT_BUILTINS = {
     "update-ref", "version", "worktree",
 }
 MAX_ALIAS_DEPTH = 8
+# Aliases can call several aliases each, so expansions grow exponentially with depth;
+# past this many in one command line the hook denies instead of timing out.
+MAX_ALIAS_EXPANSIONS = 256
+ALIAS_EXPANSIONS = [0]
 # The last part of a config key; anything else (`git grep x src/`) can't be an alias.
 ALIAS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 
@@ -444,7 +448,8 @@ def stored_refspec_applies(stored: str, refspecs, refs) -> bool:
     `refspecs`: always when there are none. Otherwise only for a refspec without a
     destination (`topic`) that names a local ref in `refs` (so never HEAD), when
     the stored refspec has a destination and its source matches that ref's full
-    name. git's refspecs know one wildcard, `*`."""
+    name. git's refspecs know one wildcard, `*`. A refspec the hook can't read
+    (`"$branch"`, `"$(git branch --show-current)"`) is taken to match."""
     if not refspecs:
         return True
     source, _, dest = stored.strip().lstrip("+").partition(":")
@@ -452,9 +457,10 @@ def stored_refspec_applies(stored: str, refspecs, refs) -> bool:
         return False
     pattern = re.compile(re.escape(source).replace(r"\*", ".*"), re.S)
     return any(
-        pattern.fullmatch(prefix + ref)
+        "$" in ref or "`" in ref or any(
+            pattern.fullmatch(prefix + ref)
+            for prefix in REF_PREFIXES if prefix + ref in refs)
         for ref in refspecs if ":" not in ref
-        for prefix in REF_PREFIXES if prefix + ref in refs
     )
 
 
@@ -493,7 +499,8 @@ def check_alias_call(sub, sub_args, global_opts, scope, depth):
         NEW_ALIASES.get(sub.lower()), read_config(scope, "--get", f"alias.{sub}"))) if v]
     if not values:
         return
-    if depth >= MAX_ALIAS_DEPTH:
+    ALIAS_EXPANSIONS[0] += 1
+    if depth >= MAX_ALIAS_DEPTH or ALIAS_EXPANSIONS[0] > MAX_ALIAS_EXPANSIONS:
         deny(f"git alias {sub!r} expands through too many aliases to check; run it "
              "yourself in a terminal.")
     env = [f"{k}={v}" for k, v in scope[2]]
@@ -728,11 +735,19 @@ def main() -> None:
     # on unparseable input as before.
     # command_argvs() yields the substitutions inside double quotes last, so they are
     # judged in the state after every later `cd` and `export`. A substitution runs
-    # before the command around it, so judge them in the state at the start too.
+    # before the command around it, in a subshell of its own, so judge each one in the
+    # state at the start too. (A nested one is judged without the `cd` of the one
+    # around it.)
     reset_shell_state(start)
-    for argv in substitution_argvs(cmd, fallback=False):
-        track_shell_state(argv)
-        check_argv(argv)
+    for inner in quoted_substitutions(cmd):
+        reset_shell_state(start, aliases=False)
+        try:
+            argvs = list(command_argvs(inner, fallback=False))
+        except ValueError:
+            continue
+        for argv in argvs:
+            track_shell_state(argv)
+            check_argv(argv)
     reset_shell_state(start, aliases=False)
     try:
         for argv in command_argvs(cmd, fallback=False):

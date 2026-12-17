@@ -103,10 +103,11 @@ def _runs_commands(argv) -> bool:
 
 # What quoted_substitutions() stops at outside and inside double quotes. Outside: an
 # escape, a single-quoted string, a comment, a here-document's delimiter, and the
-# characters that open or close something.
+# characters that open or close something. A here-document delimiter is recognised
+# only in plain forms; any other (`<<EOF.x`) leaves its body to be read as code.
 _IN_CODE = re.compile(
     r"""\\.|'[^']*'|(?<![^\s;&|()])\#[^\n]*|<<<"""
-    r"""|<<-?[ \t]*\\?(?P<q>["']?)(?P<heredoc>[A-Za-z_][\w-]*)(?P=q)|["()`\n]""", re.S)
+    r"""|<<-?[ \t]*\\?(?P<q>["']?)(?P<heredoc>[A-Za-z_][\w-]*)(?P=q)(?=[\s;&|<>()]|$)|["()`\n]""", re.S)
 _IN_QUOTES = re.compile(r'\\.|\$\(|["`]', re.S)
 
 
@@ -176,12 +177,6 @@ def command_argvs(cmd: str, fallback: bool = True):
     of the substitutions inside its double quotes. A substitution that can't be parsed
     is skipped when `fallback` is False."""
     yield from _plain_argvs(cmd, fallback)
-    yield from substitution_argvs(cmd, fallback)
-
-
-def substitution_argvs(cmd: str, fallback: bool = True):
-    """The argvs of the substitutions inside cmd's double quotes: the part of
-    command_argvs() that quoted_substitutions() finds."""
     for inner in quoted_substitutions(cmd):
         try:
             yield from _plain_argvs(inner, fallback)
