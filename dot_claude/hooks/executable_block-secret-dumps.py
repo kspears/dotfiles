@@ -202,7 +202,12 @@ def skip_options(args):
     return []
 
 
-def exec_shows_environment(tool: str, args) -> bool:
+# Container execs nested deeper than this (`docker exec a docker exec b ...`) are not
+# followed: they are not a plain form, and each level would cost another full scan.
+MAX_EXEC_DEPTH = 4
+
+
+def exec_shows_environment(tool: str, args, depth: int) -> bool:
     """`docker exec web ps eww` and the like: args are the words after the tool. The
     command is what follows the container, or with kubectl, what follows `--`. It is
     checked like any other command, so `docker exec web sudo ps e` is caught too."""
@@ -218,10 +223,10 @@ def exec_shows_environment(tool: str, args) -> bool:
         if tool in EXEC_AFTER_DASHES:
             command = skip_options(command)  # `kubectl exec pod -c app ps e`
         command = command[1:] if command[:1] == ["--"] else command
-    return bool(command) and ps_shows_environment([command])
+    return bool(command) and ps_shows_environment([command], depth + 1)
 
 
-def ps_shows_environment(argvs) -> bool:
+def ps_shows_environment(argvs, depth: int = 0) -> bool:
     """ps as the command (`ps e`, `sudo ps e`, `ssh host ps e`) or the command a
     container exec runs (`docker exec web ps e`), not as an argument (`grep ps e`) or
     another tool's subcommand (`docker compose -f x ps web`)."""
@@ -230,11 +235,14 @@ def ps_shows_environment(argvs) -> bool:
         if lead == len(argv):
             continue
         wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
+        exec_checked = False  # only the first tool word can be the command
         for i in range(lead, len(argv)):
             tool = command_name(argv[i])
-            if (tool in EXEC_TOOLS and (i == lead or wrapped)
-                    and exec_shows_environment(tool, argv[i + 1:])):
-                return True
+            if tool in EXEC_TOOLS and (i == lead or wrapped) and not exec_checked:
+                exec_checked = True
+                if depth < MAX_EXEC_DEPTH and exec_shows_environment(
+                        tool, argv[i + 1:], depth):
+                    return True
             if tool in PS_OWNERS:
                 break
             if (is_command(argv[i], "ps") and (i == lead or wrapped)

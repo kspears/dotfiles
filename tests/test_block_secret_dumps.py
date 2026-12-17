@@ -242,6 +242,14 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
+    def test_deeply_nested_execs_finish_cleanly(self):
+        # Not a plain form, so either verdict is fine, but the hook must not crash.
+        for command in ("docker exec web " * 1000 + "ps e",
+                        "ssh h " + "kubectl exec pod -- " * 20000 + "uptime"):
+            with self.subTest(command=command[:40]):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_input": None},
                         {"tool_input": {"command": ["systemctl", "show"]}},
