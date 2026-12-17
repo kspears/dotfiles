@@ -35,7 +35,7 @@ aws.zsh
 .cursor/rules/worktree-management.mdc
 {{ end }}
 
-# skills/ is home/consulting only; work machines use the company AI Spellbook
+# skills/ is home only; work machines use the company AI Spellbook
 # catalog, which never lands here.
 {{ if eq .machine "work" }}
 .claude/skills

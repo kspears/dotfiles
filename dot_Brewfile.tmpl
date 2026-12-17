@@ -73,13 +73,6 @@ cask "zed"
 cask "zoom"
 {{ end -}}
 
-# Consulting only
-{{ if eq .machine "consulting" -}}
-cask "firefox"
-cask "iterm2"
-cask "kitty"
-{{ end -}}
-
 # Work only
 {{ if eq .machine "work" -}}
 tap "atlassian/acli"
