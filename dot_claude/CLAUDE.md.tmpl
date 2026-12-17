@@ -32,28 +32,31 @@
 {{ if ne .machine "work" -}}
 ### Running each review level
 
-The levels and what counts as proof are defined under Git Workflow. Commit the work first.
+Git Workflow defines the levels and proof. Commit the work first. Every reviewer gets the same diff,
+taken against the branch the PR will target.
 
+- **Reviewer**: a fresh Opus or stronger subagent. Its prompt carries the goal, the diff range, and
+  the plan or spec path if there is one, and nothing else from the conversation. It reports bugs,
+  design issues, and deviations from the plan, and makes no edits. Running `/code-review` in the
+  session that wrote the change is not an independent review.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
-- **Standard**: `/code-review medium`, and run the proof yourself.
+- **Standard**: one reviewer, told to run `/code-review medium`. Run the proof yourself.
 - **Deep**: run these three in parallel, then triage the results together:
-  - `/code-review high`.
-  - The `verifier` agent. Give it the goal, the diff range, and the ordinary uses to exercise.
+  - One reviewer, told to run `/code-review high`.
+  - The `verifier` agent, for the proof. Give it the goal, the diff range, the plan or spec path, the
+    ordinary uses to exercise, and the limits on live systems.
 {{- if eq .machine "home" }}
   - Codex, in the background, with the output sent to a scratch file:
-    `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <default branch>`.
+    `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
     Always name the model, because Codex's configured default is a faster, weaker one. The findings
-    follow the last `codex` line of the output. If Codex is unavailable or fails, use the blind
-    reviewer below and say so in the PR.
+    follow the last `codex` line of the output. If Codex is unavailable or fails, use a second
+    reviewer without `/code-review` and say so in the PR.
 {{- else }}
-  - The blind reviewer below. Do not send code from this machine to Codex: it may belong to a
-    client.
+  - A second reviewer, without `/code-review`. Do not send code from this machine to Codex: it may
+    belong to a client.
 {{- end }}
-- **Blind reviewer**: an Opus or stronger subagent with no conversation context. Its prompt carries
-  the plan file path if there is one, the diff, and the goal, and nothing else from the
-  conversation. It reports bugs, design issues, and deviations from the plan, and makes no edits.
-- Reproduce a serious finding before acting on it or escalating it. If it cannot be reproduced, say
-  so.
+- Try to reproduce a serious finding before acting on it. If it cannot be reproduced safely,
+  escalate it and say so.
 - Run `/simplify` only when the diff adds a lot of new code or a new abstraction, and run it before
   the reviews so they see the final code.
 {{- else -}}
@@ -69,8 +72,8 @@ The levels and what counts as proof are defined under Git Workflow. Commit the w
 ### Review triage and escalation
 
 {{ if ne .machine "work" -}}
-- Sort every finding (`/code-review`, Codex, blind review, `verifier`, `/simplify`, CI reviewers)
-  into one of three outcomes:
+- Sort every finding (reviewers, Codex, `verifier`, `/simplify`, CI reviewers) into one of three
+  outcomes:
 {{- else -}}
 - Sort every review finding (blind review, `/simplify`, `/code-review`, CI reviewers) into one of
   three outcomes:
@@ -79,10 +82,11 @@ The levels and what counts as proof are defined under Git Workflow. Commit the w
   - **Note**: applied, but a reviewer would want to know. One line in the PR description.
   - **Escalate**: anything the "Ask for direction" rule under Autonomy and Decisions covers, a
     security or privacy tradeoff accepted rather than fixed, anything that could not be verified,
-{{ if ne .machine "work" }}    and every correctness, security, or data-loss finding you would reject or only partly apply.
-- Never drop a finding silently. The author does not get the last word on a correctness, security,
-  or data-loss finding against its own work: rejecting one is an escalation. List declined style and
-  simplification suggestions, with the reason, under the PR's detailed changes instead.
+{{ if ne .machine "work" }}    and every correctness, security, data-loss, or plan-deviation finding you would reject or only
+    partly apply.
+- Never drop a finding silently. The author does not get the last word on those findings against its
+  own work: rejecting one is an escalation. List every other declined finding, with the reason,
+  under the PR's detailed changes.
 {{ else }}    and every finding you would reject or only partly apply.
 - Never drop a finding silently. The author does not get the last word on a finding against its
   own work: rejecting one is an escalation.

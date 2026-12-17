@@ -9,32 +9,49 @@
 - After committing, stop and wait for the user to test manually, except for planned work (below).
 - Once the user confirms the change is good, push and open a PR automatically — no extra prompting.
   For planned work, push and open the PR without waiting for that confirmation.
-- Before opening any PR, pick its review level from what the change could break and how hard that
-  is to undo, not from its line count. Judge the final diff, including commits pushed after the PR
-  opens. When unsure, take the higher level. Never open the PR before that level's review and proof
-  are done. State the level and why right after the PR description's opening sentences.
-  - **Quick**: easily undone changes that alter no program behavior (docs, comments, assets), and
-    small declarative config whose plan or dry run shows no destroy or replace. Reread the whole
-    diff, check each claim it makes against the code, and run the repository's checks. No review
-    agents.
-  - **Standard** (the default): features, bug fixes, refactors, scripts, copy the public reads, and
-    runbooks whose steps touch live systems or data. One independent review at medium effort, plus
-    proof.
-  - **Deep**: any change to how these behave: sign-in, permissions, secrets, cryptography,
-    networking or firewalls, DNS or mail delivery, deletion or migration of data, destroying or
-    replacing live infrastructure, CI or deploy pipelines, untrusted input that reaches a model, or
-    agent instructions, hooks, or settings that govern review, approval, deploys, or safety. Two
-    independent reviews, by different models where possible, plus proof run by a clean-context agent
-    that did not write the change. The PR says how to undo it.
+- Before opening any PR, pick its review level from what happens if the change is wrong and how hard
+  that is to undo, not from its line count. If two levels fit, take the higher one only when the
+  damage could reach users, data, or security before someone could revert it. Never open the PR
+  before that level's review and proof are done. State the level and why right after the PR
+  description's opening sentences.
+  - **Quick**: the worst case is cosmetic or one easy revert. Docs, comments, assets, generated
+    reports, text a script only prints, the project's own version number, and small declarative
+    config that a plan, dry run, or validator shows is harmless. Reread the diff, check statements
+    about how something works against the code, check instruction files for conflicts with existing
+    rules, and run the repository's checks. No review agents and no separate proof.
+  - **Standard** (the default): features, bug fixes, refactors, scripts, dependency upgrades, copy
+    the public reads, and runbooks whose steps touch live systems or data. One independent review
+    at medium effort, plus proof.
+  - **Deep**: the change alters how one of these behaves, not merely code that runs near it:
+    sign-in, permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery,
+    deletion or migration of data, destroying or replacing live infrastructure, the credentials,
+    gates, or publishing steps of CI and deploy pipelines, untrusted input that reaches a model, or
+    agent instructions, hooks, or settings that govern review, approval, deploys, or safety. Also
+    Deep: anything that could break an app for everyone and cannot be reverted quickly, such as a
+    mobile app's launch path or the format of data stored on devices. Two independent reviews, by
+    different models where possible, plus proof run by a clean-context agent. The PR says how to
+    undo the change.
+- An independent review is done by an agent that did not write the change and has not seen the
+  conversation.
 - Proof means running the change, not only reading it or passing its tests. Exercise the case it was
   made for, the failure it guards against, and the ordinary use around it that should still work.
-  For a filter, hook, gate, or parser, also replay real past inputs through the old and new versions
-  when they exist, without printing any secrets they hold. The PR's evidence section lists what was
-  run and what could not be.
-- Raise a Quick or Standard change one level when a review or proof confirms a serious problem (data
-  loss, a security hole, a broken main path) or when the fixes rewrite much of the change.
-- After fixing findings, review only the fixes. Stop when a round confirms no new correctness or
-  security problem, or after two rounds; anything still open then goes to the user.
+  - For a filter, hook, gate, or parser, also replay real past inputs through the old and new
+    versions when they exist, without printing any secrets they hold.
+  - For a change that only takes effect live, proof before the merge is the plan, dry run,
+    validator, or a non-production environment. Never touch the live system to get it. The PR names
+    the check to run after the deploy.
+  - For public copy, check every claim against the product. For a runbook, run the read-only steps
+    and dry-run the rest.
+  - When a plan or spec exists, check the result against its acceptance criteria and report any
+    deviation.
+  - Proof is done when everything that can safely run before the merge has run. The PR's evidence
+    section lists what was run and what was not.
+- Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
+  broken main path), when the fixes rewrite much of the change, or when later commits call for it,
+  even after the PR opens. Then run the new level's review and proof on the whole diff.
+- If the level is unchanged, review only the fixes: reread small ones yourself, and give larger ones
+  to one independent reviewer. Stop when a round confirms no new correctness or security problem, or
+  after two rounds per PR; anything still open then goes to the user.
 - When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
   That single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
