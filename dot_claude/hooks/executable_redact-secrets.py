@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Post-Bash hook: scan tool output for secret-shaped values; replace inline.
+"""Post-Bash hook: replace secret-shaped values in tool output before Claude sees it.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
-recursively, applies regex substitutions to known secret shapes, and — if
-anything matched — returns a `decision=block` result whose `reason` is the
-redacted output. That replaces what the model sees with a redacted version,
-keeping the structure of the output but blanking the values.
+recursively and applies regex substitutions to known secret shapes. If anything
+matched, returns the redacted response as `hookSpecificOutput.updatedToolOutput`
+(Claude Code 2.1.121 or later), which Claude gets instead of the original. The
+response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage):
+the docs warn that a replacement in another shape can let the original through.
+
+What this does not cover: the command has already run, so the user's terminal and
+telemetry still hold the original; a command moved to the background reaches this
+hook with no output; and Monitor's output does not pass through a Bash hook.
+
+Scope: like the secret-dump filter, this catches plain, literal forms of a secret,
+not every way of spelling one.
 
 If nothing matched, exits 0 silently and the original output passes through.
 """
@@ -19,13 +27,20 @@ from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 
-# Env-assignment patterns: NAME=value where NAME ends in a secret-bearing suffix.
+# NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`
+# may have spaces or tabs around it, as in an INI file such as ~/.aws/credentials,
+# but not a line break, and is not `==`. A value that starts a call or subscript
+# (`PUSH_KEY = re.compile(...)`, `API_KEY = os.environ["X"]`) is code, not a secret.
 ENV_ASSIGN = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD))"
-    r"(\s*=\s*)"
+    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)|PGPASSWORD)"
+    r"([ \t]*=(?!=)[ \t]*)"
+    r"(?![\w.]*[(\[])"
     r"([^\s\"',]+)",
     re.I,
 )
+
+# The password in a URL's user info: the part after `user:` and before `@host`.
+URL_PASSWORD = re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:/@\"']+:)([^\s/@\"']+)(@)", re.I)
 
 # Known opaque secret shapes — match-and-replace the full token.
 SHAPE_PATTERNS = [
@@ -44,20 +59,13 @@ def redact_text(text: str) -> tuple[str, bool]:
     """Return (text, changed). Replace matches with REDACTED."""
     if not isinstance(text, str) or not text:
         return text, False
-    changed = False
-
-    def env_repl(m: re.Match) -> str:
-        nonlocal changed
-        changed = True
-        return f"{m.group(1)}{m.group(2)}{REDACTED}"
-
-    text = ENV_ASSIGN.sub(env_repl, text)
+    text, n_env = ENV_ASSIGN.subn(rf"\1\2{REDACTED}", text)
+    text, n_url = URL_PASSWORD.subn(rf"\1{REDACTED}\3", text)
+    changed = bool(n_env or n_url)
 
     for pat in SHAPE_PATTERNS:
-        new_text, n = pat.subn(REDACTED, text)
-        if n:
-            changed = True
-            text = new_text
+        text, n = pat.subn(REDACTED, text)
+        changed = changed or bool(n)
     return text, changed
 
 
@@ -82,24 +90,6 @@ def walk_redact(node):
     return node, False
 
 
-def stringify_response(resp) -> str:
-    """Best-effort textual reconstruction of a tool_response for the model."""
-    if isinstance(resp, str):
-        return resp
-    if isinstance(resp, dict):
-        parts = []
-        for key in ("stdout", "output", "result", "content"):
-            v = resp.get(key)
-            if isinstance(v, str) and v:
-                parts.append(v)
-        stderr = resp.get("stderr")
-        if isinstance(stderr, str) and stderr.strip():
-            parts.append("---stderr---\n" + stderr)
-        if parts:
-            return "\n".join(parts)
-    return json.dumps(resp, indent=2)
-
-
 def main() -> None:
     env = read_payload()  # fail open on a malformed envelope
 
@@ -111,15 +101,12 @@ def main() -> None:
     if not changed:
         allow()
 
-    redacted_body = stringify_response(resp)
-    reason = (
-        "[redact-secrets hook] the tool output contained values matching "
-        "secret-bearing patterns (API keys, env-var assignments ending in "
-        "_TOKEN/_KEY/_SECRET/_PASS/_PASSWORD, or PEM private keys). Values "
-        "replaced with [REDACTED]. Redacted output follows:\n\n"
-        + redacted_body
-    )
-    print(json.dumps({"decision": "block", "reason": reason}))
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": resp,
+        }
+    }))
 
 
 if __name__ == "__main__":
