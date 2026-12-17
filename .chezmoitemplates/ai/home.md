@@ -6,18 +6,19 @@
 - Use `feat/short-description` or `fix/short-description` when the repository has no stricter convention.
 - Never rewrite pushed history or force-push.
 - Commit completed work on the branch automatically — do not ask for confirmation.
-- After committing, run the review loop and proof (see Criteria, Review, and Proof), push, open the
-  PR, and hand over the evidence, without waiting for a manual test. This replaces the shared rule to
-  stop for one, except in step-by-step mode. The user decides from the evidence, not by reading the
-  diff.
+- Once the work is complete and committed, run the proof and review loop (see Criteria, Review, and
+  Proof), push, open the PR, and hand over the evidence, without waiting for a manual test. This
+  replaces the shared rule to stop for one, except in step-by-step mode. The user decides from the
+  evidence, not by reading the diff. In a repository the user does not own, such as a client's, hand
+  over the evidence first and ask before pushing or opening the PR.
 - When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
   That single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
 - Never merge, tag, or release unless explicitly requested.
 - Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
   `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
-  default-branch deploy silently reverts it. Before the merge, the manual test is the plan, dry
-  run, or a non-production environment; verify the live system after the deploy. Deploy a feature
+  default-branch deploy silently reverts it. Before the merge, the proof is the plan, dry run,
+  or a non-production environment; verify the live system after the deploy. Deploy a feature
   branch only with the user's say-so, then open its PR next.
 - When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
   as the default.
@@ -27,7 +28,8 @@
 
 - Before building, write down the criteria the result must meet: the spec's or plan's acceptance
   criteria, or the request restated as a few checkable statements (one is enough for a small change).
-  Show them to the user in the first update. Do not weaken or drop one later without asking.
+  Quote the request word for word above them, and show both to the user in the first update. Do not
+  weaken or drop a criterion later without asking.
 - Before opening any PR, pick its review level from what happens if the change is wrong and how hard
   that is to undo, not from its line count. Undoing means reversing the effect, not only reverting
   the commit. If two levels fit, take the higher one when a mistake could do lasting harm to users,
@@ -35,26 +37,28 @@
   Judge a change that records something already applied live by what it did live. Never open the PR
   before that level's review and proof are done. State the level and why right after the PR
   description's opening sentences.
-  - **Quick**: the worst case is cosmetic or one easy revert. Docs, comments, assets, generated
-    reports, text a script prints only for people, a version number whose change triggers no
-    release, and small declarative config that a plan, dry run, or validator shows is harmless.
-    Reread the diff, check statements about how something works against the code, check instruction
-    files for conflicts with existing rules, and run the repository's checks. No review agents and
-    no separate proof.
-  - **Standard** (the default): features, bug fixes, refactors, scripts, dependency upgrades, copy
-    the public reads, and runbooks whose steps touch live systems or data. One independent review
-    at medium effort, plus proof.
+  - **Quick**: only docs, comments, assets, generated reports, text a script prints only for people, a
+    version number whose change triggers no release, and small declarative config. Infrastructure
+    config needs a plan or dry run that shows no destroy or replace; other config needs a validator
+    or dry run where one exists. Reread the diff, check statements about how something works against
+    the code, check instruction files for conflicts with existing rules, and run the repository's
+    checks. No review agents and no separate proof.
+  - **Standard** (the default, and the lowest level for any other change to code or scripts):
+    features, bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose
+    steps touch live systems or data. Proof, then one independent review at medium effort, or low
+    effort for a fix of a few lines.
   - **Deep**: the change alters how one of these behaves, not merely code that runs near it:
     sign-in, permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery,
     deletion or migration of data (runbook steps included), destroying or replacing live
     infrastructure, the triggers, permissions, credentials, third-party code, gates, or publishing
     steps of CI and deploy pipelines, a shipped app's launch path or the format of the data it
     stores on devices, untrusted input that reaches a model, or agent instructions, hooks, or
-    settings that govern review, approval, deploys, or safety. Two independent reviews, by different
-    models where possible, plus proof run by a clean-context agent. The PR says how to undo the
+    settings that govern review, approval, deploys, or safety. Proof run by a clean-context agent,
+    then two independent reviews, by different models where possible. The PR says how to undo the
     change.
 - An independent review is done by an agent that did not write the change and has not seen the
-  conversation.
+  conversation. It also judges whether the criteria cover the quoted request, whether the evidence
+  proves each criterion, and whether the level is high enough.
 - Proof means running the change, not only reading it or passing its tests. Exercise the case it was
   made for, the failure it guards against, and the ordinary use around it that should still work.
   - For a filter, hook, gate, or parser, also replay real past inputs through the old and new
@@ -71,20 +75,25 @@
 - Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
   broken main path), when the fixes rewrite much of the change, or when later commits call for it,
   even after the PR opens. Then run the new level's review and proof on the whole diff.
-- Reviews loop until clean. Fix the confirmed findings, rerun the proof those fixes could affect, and
-  check the fixes again: reread them yourself at Quick, and at Standard when they are small; otherwise
-  give them to one independent reviewer. Repeat until a round finds no new correctness, security, or
-  criteria problem. Style suggestions do not start another round.
-- Do not hand over work as finished while such a problem is open. If a third round still finds new
-  serious problems, rethink the approach instead of patching it again. Stop and ask only when the
-  same problem has failed three times or the fix would change a criterion.
+- Reviews loop until clean. Fix the confirmed findings and commit, rerun the proof those fixes could
+  affect (at Deep, the clean-context agent reruns it), update the criteria table, and check the fixes
+  again: reread them yourself at Quick, and at Standard when they change only a few lines; otherwise
+  give them to one independent reviewer. Each check, your own reread included, is a round. Repeat
+  until a round finds no new correctness, security, or criteria problem. Style suggestions do not
+  start another round.
+- Do not present work as finished while such a problem is open. If a third round still finds new
+  serious problems, rethink the approach instead of patching it again. If the round after that does
+  too, stop and hand over what is still open, marked not met.
+- The loop never overrides a rule that requires asking first: one-way doors, deleting files, public
+  interfaces, and the rest of Ask for direction still apply to review fixes. Also ask when a fix
+  would change a criterion.
 - Commits that add new work after the review are not fixes: review and prove them at the PR's level
   before the merge.
-- Put a `## Criteria` table in every PR, after `## Needs your call`: each starting criterion in its
-  original words, how it was checked, and what was observed (command and result, before and after, or
-  a screenshot). Mark each one met, not met, or needs the user. Never mark one met from reading the
-  code alone if it could have been run. For one that needs the user's eyes, account, or device, give
-  the exact steps. Repeat the table in the hand-over message.
+- Put a `## Criteria` table in every PR, after `## Needs your call`, under the quoted request. For
+  each starting criterion, in its original words, give how it was checked and what was observed
+  (command and result, before and after, or a screenshot). Mark it met, not met, or needs the user.
+  Never mark one met from reading the code alone if it could have been run. For one that needs the
+  user's eyes, account, or device, give the exact steps. Repeat the table in the hand-over message.
 
 ## Planned Work
 
