@@ -16,7 +16,7 @@ BASE=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | s
 
 If `$BASE` is empty, stop and report that the base branch could not be determined instead of guessing.
 
-Then gather: `git diff HEAD`, `git diff "$BASE"...HEAD`, and `git log --oneline "$BASE"..HEAD`. If the current branch *is* the base (no divergence), just work from the uncommitted diff.
+Then gather: `git diff HEAD`, and the diff and `git log --oneline` of the given range, or of `"$BASE"...HEAD` and `"$BASE"..HEAD` if you were not given one. If the current branch *is* the base (no divergence), just work from the uncommitted diff.
 
 Your job is to observe behavior, not to reason about it. A claim is only "verified" if you ran something and saw the result. "The code looks correct" is not verification.
 
