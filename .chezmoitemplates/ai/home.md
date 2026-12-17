@@ -10,27 +10,30 @@
 - Once the user confirms the change is good, push and open a PR automatically — no extra prompting.
   For planned work, push and open the PR without waiting for that confirmation.
 - Before opening any PR, pick its review level from what happens if the change is wrong and how hard
-  that is to undo, not from its line count. If two levels fit, take the higher one only when the
-  damage could reach users, data, or security before someone could revert it. Never open the PR
+  that is to undo, not from its line count. Undoing means reversing the effect, not only reverting
+  the commit. If two levels fit, take the higher one when a mistake could do lasting harm to users,
+  data, security, or the rules agents work under, or when you cannot tell; otherwise take the lower.
+  Judge a change that records something already applied live by what it did live. Never open the PR
   before that level's review and proof are done. State the level and why right after the PR
   description's opening sentences.
   - **Quick**: the worst case is cosmetic or one easy revert. Docs, comments, assets, generated
-    reports, text a script only prints, the project's own version number, and small declarative
-    config that a plan, dry run, or validator shows is harmless. Reread the diff, check statements
-    about how something works against the code, check instruction files for conflicts with existing
-    rules, and run the repository's checks. No review agents and no separate proof.
+    reports, text a script prints only for people, a version number whose change triggers no
+    release, and small declarative config that a plan, dry run, or validator shows is harmless.
+    Reread the diff, check statements about how something works against the code, check instruction
+    files for conflicts with existing rules, and run the repository's checks. No review agents and
+    no separate proof.
   - **Standard** (the default): features, bug fixes, refactors, scripts, dependency upgrades, copy
     the public reads, and runbooks whose steps touch live systems or data. One independent review
     at medium effort, plus proof.
   - **Deep**: the change alters how one of these behaves, not merely code that runs near it:
     sign-in, permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery,
-    deletion or migration of data, destroying or replacing live infrastructure, the credentials,
-    gates, or publishing steps of CI and deploy pipelines, untrusted input that reaches a model, or
-    agent instructions, hooks, or settings that govern review, approval, deploys, or safety. Also
-    Deep: anything that could break an app for everyone and cannot be reverted quickly, such as a
-    mobile app's launch path or the format of data stored on devices. Two independent reviews, by
-    different models where possible, plus proof run by a clean-context agent. The PR says how to
-    undo the change.
+    deletion or migration of data (runbook steps included), destroying or replacing live
+    infrastructure, the triggers, permissions, credentials, third-party code, gates, or publishing
+    steps of CI and deploy pipelines, a shipped app's launch path or the format of the data it
+    stores on devices, untrusted input that reaches a model, or agent instructions, hooks, or
+    settings that govern review, approval, deploys, or safety. Two independent reviews, by different
+    models where possible, plus proof run by a clean-context agent. The PR says how to undo the
+    change.
 - An independent review is done by an agent that did not write the change and has not seen the
   conversation.
 - Proof means running the change, not only reading it or passing its tests. Exercise the case it was
@@ -49,9 +52,11 @@
 - Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
   broken main path), when the fixes rewrite much of the change, or when later commits call for it,
   even after the PR opens. Then run the new level's review and proof on the whole diff.
-- If the level is unchanged, review only the fixes: reread small ones yourself, and give larger ones
-  to one independent reviewer. Stop when a round confirms no new correctness or security problem, or
-  after two rounds per PR; anything still open then goes to the user.
+- If the level is unchanged, review only the fixes. Give them to one independent reviewer, except
+  that at Standard you may reread small ones yourself. Stop when a round confirms no new correctness
+  or security problem, or after two rounds of fixes; anything still open then goes to the user.
+- Commits that add new work after the review are not fixes: review and prove them at the PR's level
+  before the merge.
 - When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
   That single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
