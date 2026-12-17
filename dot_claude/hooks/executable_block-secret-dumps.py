@@ -15,7 +15,8 @@ blocking every glob broke ordinary commands such as `ls *`.
 
 A single-line command can be hundreds of KB, so every matcher does work linear
 in its length: a hook that times out lets the command through. (The shlex
-unquoting in main() is slower on one very long unbroken word.)
+unquoting in main() is not: it is quadratic in one very long unbroken word, and
+can time out at a few MB.)
 """
 import os
 import re
