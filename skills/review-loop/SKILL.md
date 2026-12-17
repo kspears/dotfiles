@@ -76,12 +76,14 @@ the same diff.
 
 ### In Claude Code
 
-- Reviewers are fresh subagents on Opus or stronger, with `model` set. Running `/code-review` in the
-  session that wrote the change is not an independent review. `/code-review` works on the session's own
-  directory, so the reviewer checks that it covered the right repository and diff. If it did not, the
-  reviewer discards its results and reads the diff by hand at the same depth.
+- Reviewers are fresh subagents on Opus, with `model: "opus"` set, even when the session runs on a
+  stronger model. Running `/code-review` in the session that wrote the change is not an independent
+  review. `/code-review` works on the session's own directory, so the reviewer checks that it covered
+  the right repository and diff. If it did not, the reviewer discards its results and reads the diff by
+  hand at the same depth.
 - Run `/simplify` only when the diff adds a lot of new code or a new abstraction. Run it, and commit its
-  edits, before the proof and the reviews.
+  edits, before the proof and the reviews. When the session runs above Opus, have an Opus subagent run
+  it, since its own agents may run on the session's model.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
 - **Standard**: run the proof yourself, then send the evidence to one reviewer, told to run
   `/code-review medium <PR base>...HEAD` (`low` for a fix of a few lines) as part of its review.

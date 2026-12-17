@@ -4,7 +4,8 @@
 chezmoi pipes the current ~/.claude/settings.json to the script on stdin (empty
 when the file does not exist yet) and writes stdout back. This checks that an
 empty, a garbage, and a populated input all produce a JSON object, that runtime
-keys survive the merge, and that every command the settings point at exists in
+keys survive the merge, that env sets the default subagent model and keeps its
+other keys, and that every command the settings point at exists in
 the rendered destination next to the script.
 
 Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination>
@@ -18,7 +19,9 @@ SAMPLE = {
     "model": "opus",
     "enabledPlugins": {"example@market": True},
     "hooks": {"PreToolUse": [{"matcher": "Stale", "hooks": []}]},
+    "env": {"EXAMPLE": "1", "CLAUDE_CODE_SUBAGENT_MODEL": "fable"},
 }
+SUBAGENT_MODEL = "opus"
 
 
 def run(script: str, stdin: str) -> dict:
@@ -59,6 +62,13 @@ def main() -> None:
             sys.exit(f"unmanaged key {key!r} was not preserved: {merged.get(key)!r}")
     if merged["hooks"] == SAMPLE["hooks"]:
         sys.exit("managed key 'hooks' was not enforced over the existing value")
+    expected_env = {"EXAMPLE": "1", "CLAUDE_CODE_SUBAGENT_MODEL": SUBAGENT_MODEL}
+    if merged.get("env") != expected_env:
+        sys.exit(f"env should keep other keys and set the subagent model: {merged.get('env')!r}")
+    for stdin in ("", '{"env": "not an object"}'):
+        env = run(script, stdin).get("env")
+        if env != {"CLAUDE_CODE_SUBAGENT_MODEL": SUBAGENT_MODEL}:
+            sys.exit(f"env subagent model not set for input {stdin!r}: {env!r}")
 
     for cmd in commands(merged):
         exe = cmd.split()[0]
