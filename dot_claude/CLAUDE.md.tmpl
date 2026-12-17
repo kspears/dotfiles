@@ -32,20 +32,22 @@
 {{ if ne .machine "work" -}}
 ### Running each review level
 
-Git Workflow defines the levels and proof. Commit the work first. Every reviewer gets the same diff,
-taken against the branch the PR will target.
+The Criteria, Review, and Proof section defines the levels, the proof, and the loop. Commit the work
+first. Every reviewer gets the same diff, taken against the branch the PR will target.
 
-- **Reviewer**: a fresh subagent on Opus or stronger, with `model` set. Its prompt carries the goal,
-  the diff range, and the plan or spec path if there is one, and nothing else from the conversation.
-  It reports bugs, design issues, and deviations from the plan, and makes no edits. Running
-  `/code-review` in the session that wrote the change is not an independent review.
+- **Reviewer**: a fresh subagent on Opus or stronger, with `model` set. Its prompt carries the
+  starting criteria, the diff range, the plan or spec path if there is one, and the evidence gathered
+  so far, and nothing else from the conversation. It reports bugs, design issues, unmet criteria, and
+  evidence that does not support its claim, and makes no edits. Running `/code-review` in the session
+  that wrote the change is not an independent review.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
 - **Standard**: one reviewer, told to run `/code-review medium <PR base>...HEAD`. Run the proof
   yourself.
 - **Deep**: run these three in parallel, then triage the results together:
   - One reviewer, told to run `/code-review high <PR base>...HEAD`.
-  - The `verifier` agent, for the proof. Give it the goal, the diff range, the plan or spec path, the
-    ordinary uses to exercise, and the limits on live systems.
+  - The `verifier` agent, for the proof. Give it the starting criteria, the diff range, the plan or
+    spec path, the ordinary uses to exercise, and the limits on live systems. The PR's criteria table
+    uses its results, not yours.
 {{- if eq .machine "home" }}
   - Codex, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.

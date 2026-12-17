@@ -6,9 +6,28 @@
 - Use `feat/short-description` or `fix/short-description` when the repository has no stricter convention.
 - Never rewrite pushed history or force-push.
 - Commit completed work on the branch automatically — do not ask for confirmation.
-- After committing, stop and wait for the user to test manually, except for planned work (below).
-- Once the user confirms the change is good, push and open a PR automatically — no extra prompting.
-  For planned work, push and open the PR without waiting for that confirmation.
+- After committing, run the review loop and proof (see Criteria, Review, and Proof), push, open the
+  PR, and hand over the evidence, without waiting for a manual test. This replaces the shared rule to
+  stop for one, except in step-by-step mode. The user decides from the evidence, not by reading the
+  diff.
+- When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
+  That single command merges, switches local to the default branch, pulls, and deletes the local
+  branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
+- Never merge, tag, or release unless explicitly requested.
+- Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
+  `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
+  default-branch deploy silently reverts it. Before the merge, the manual test is the plan, dry
+  run, or a non-production environment; verify the live system after the deploy. Deploy a feature
+  branch only with the user's say-so, then open its PR next.
+- When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
+  as the default.
+- When asked to check a CI pipeline, run `gh run` commands directly rather than asking first.
+
+## Criteria, Review, and Proof
+
+- Before building, write down the criteria the result must meet: the spec's or plan's acceptance
+  criteria, or the request restated as a few checkable statements (one is enough for a small change).
+  Show them to the user in the first update. Do not weaken or drop one later without asking.
 - Before opening any PR, pick its review level from what happens if the change is wrong and how hard
   that is to undo, not from its line count. Undoing means reversing the effect, not only reverting
   the commit. If two levels fit, take the higher one when a mistake could do lasting harm to users,
@@ -46,39 +65,34 @@
     run after the deploy.
   - For public copy, check every claim against the product. For a runbook, run the read-only steps
     and dry-run the rest.
-  - When a plan or spec exists, check the result against its acceptance criteria and report any
-    deviation.
+  - Cover every starting criterion, and report any deviation from the plan or spec.
   - Proof is done when everything that can safely run before the merge has run. The PR's evidence
     section lists what was run and what was not.
 - Raise the level when a review or proof confirms a serious problem (data loss, a security hole, a
   broken main path), when the fixes rewrite much of the change, or when later commits call for it,
   even after the PR opens. Then run the new level's review and proof on the whole diff.
-- If the level is unchanged, review only the fixes. Reread them yourself at Quick, and at Standard
-  when they are small; otherwise give them to one independent reviewer. Stop when a round confirms no new correctness
-  or security problem, or after two rounds of fixes; anything still open then goes to the user.
+- Reviews loop until clean. Fix the confirmed findings, rerun the proof those fixes could affect, and
+  check the fixes again: reread them yourself at Quick, and at Standard when they are small; otherwise
+  give them to one independent reviewer. Repeat until a round finds no new correctness, security, or
+  criteria problem. Style suggestions do not start another round.
+- Do not hand over work as finished while such a problem is open. If a third round still finds new
+  serious problems, rethink the approach instead of patching it again. Stop and ask only when the
+  same problem has failed three times or the fix would change a criterion.
 - Commits that add new work after the review are not fixes: review and prove them at the PR's level
   before the merge.
-- When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
-  That single command merges, switches local to the default branch, pulls, and deletes the local
-  branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
-- Never merge, tag, or release unless explicitly requested.
-- Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
-  `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
-  default-branch deploy silently reverts it. Before the merge, the manual test is the plan, dry
-  run, or a non-production environment; verify the live system after the deploy. Deploy a feature
-  branch only with the user's say-so, then open its PR next.
-- When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
-  as the default.
-- When asked to check a CI pipeline, run `gh run` commands directly rather than asking first.
+- Put a `## Criteria` table in every PR, after `## Needs your call`: each starting criterion in its
+  original words, how it was checked, and what was observed (command and result, before and after, or
+  a screenshot). Mark each one met, not met, or needs the user. Never mark one met from reading the
+  code alone if it could have been run. For one that needs the user's eyes, account, or device, give
+  the exact steps. Repeat the table in the hand-over message.
 
 ## Planned Work
 
 When a spec in `docs/specs/` and a reviewed plan exist and the user has approved the plan, carry
 the plan out without stopping between milestones. Implement, test, and iterate until the checks
-pass; run the review and proof that the whole diff's level calls for (Git Workflow); push the branch
-and open the PR; then hand over the finished result for refinement. Post a one-line note at each
-milestone without waiting for an answer. Make reversible decisions yourself and list them in the PR
-description.
+pass; run the review loop and proof that the whole diff's level calls for; push the branch and open
+the PR; then hand over the evidence. Post a one-line note at each milestone without waiting for an
+answer. Make reversible decisions yourself and list them in the PR description.
 
 Stop and ask only at a one-way door:
 
