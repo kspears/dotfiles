@@ -28,8 +28,9 @@
 
 - Before building, write down the criteria the result must meet: the spec's or plan's acceptance
   criteria, or the request restated as a few checkable statements (one is enough for a small change).
-  Quote the request word for word above them, and show both to the user in the first update. Do not
-  weaken or drop a criterion later without asking.
+  Quote the request word for word above them, and show both to the user in the first update. When the
+  user adds or changes a requirement later, add their words to the quote and update the criteria. Do
+  not weaken or drop a criterion without asking.
 - Before opening any PR, pick its review level from what happens if the change is wrong and how hard
   that is to undo, not from its line count. Undoing means reversing the effect, not only reverting
   the commit. If two levels fit, take the higher one when a mistake could do lasting harm to users,
@@ -57,8 +58,8 @@
     then two independent reviews, by different models where possible. The PR says how to undo the
     change.
 - An independent review is done by an agent that did not write the change and has not seen the
-  conversation. It also judges whether the criteria cover the quoted request, whether the evidence
-  proves each criterion, and whether the level is high enough.
+  conversation. At least one reviewer also judges whether the criteria cover the quoted request,
+  whether the evidence proves each criterion, and whether the level is high enough.
 - Proof means running the change, not only reading it or passing its tests. Exercise the case it was
   made for, the failure it guards against, and the ordinary use around it that should still work.
   - For a filter, hook, gate, or parser, also replay real past inputs through the old and new
@@ -89,19 +90,23 @@
   would change a criterion.
 - Commits that add new work after the review are not fixes: review and prove them at the PR's level
   before the merge.
-- Put a `## Criteria` table in every PR, after `## Needs your call`, under the quoted request. For
-  each starting criterion, in its original words, give how it was checked and what was observed
-  (command and result, before and after, or a screenshot). Mark it met, not met, or needs the user.
-  Never mark one met from reading the code alone if it could have been run. For one that needs the
-  user's eyes, account, or device, give the exact steps. Repeat the table in the hand-over message.
+- Put a `## Criteria` table in every PR, after `## Needs your call`. For each criterion, give how it
+  was checked and what was observed (command and result, before and after, or a screenshot). Mark it
+  met, not met, or needs the user. Never mark one met from reading the code alone if it could have
+  been run. For one that needs the user's eyes, account, or device, give the exact steps.
+- Repeat the table in the hand-over message, under the quoted request. Keep the quote out of the PR,
+  and leave private details (names, customer data, incidents, hosts, secrets) out of its criteria and
+  evidence; say in the hand-over what was left out.
 
 ## Planned Work
 
 When a spec in `docs/specs/` and a reviewed plan exist and the user has approved the plan, carry
 the plan out without stopping between milestones. Implement, test, and iterate until the checks
 pass; run the review loop and proof that the whole diff's level calls for; push the branch and open
-the PR; then hand over the evidence. Post a one-line note at each milestone without waiting for an
-answer. Make reversible decisions yourself and list them in the PR description.
+the PR; then hand over the evidence. In a repository the user does not own, approving the plan does
+not approve publishing: hand over the evidence and ask before pushing. Post a one-line note at each
+milestone without waiting for an answer. Make reversible decisions yourself and list them in the PR
+description.
 
 Stop and ask only at a one-way door:
 

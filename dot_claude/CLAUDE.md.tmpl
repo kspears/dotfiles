@@ -56,9 +56,10 @@ as `origin/main`), so that every reviewer sees the same diff.
 {{- if eq .machine "home" }}
   - Codex, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
-    Always name the model, because Codex's configured default is a faster, weaker one. The findings
-    follow the last `codex` line of the output. If Codex is unavailable or fails, use a second
-    reviewer without `/code-review` and say so in the PR.
+    It reviews the code only; the other reviewer judges the criteria and evidence. Always name the
+    model, because Codex's configured default is a faster, weaker one. The findings follow the last
+    `codex` line of the output. If Codex is unavailable or fails, use a second reviewer without
+    `/code-review` and say so in the PR.
 {{- else }}
   - A second reviewer, without `/code-review`. Do not send code from this machine to Codex: it may
     belong to a client.
