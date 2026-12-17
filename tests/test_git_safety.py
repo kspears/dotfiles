@@ -295,6 +295,8 @@ class ForcePushTest(GitSafetyTestCase):
             ("+refs/heads/topic:refs/heads/main", "topic:main", False),
             ("+refs/heads/other:refs/heads/main", "topic:main", False),
             ("refs/heads/topic:refs/heads/main", "topic", False),
+            ("+topic:main", "topic", False),
+            ("+HEAD:refs/heads/main", "HEAD", False),
         ):
             with self.subTest(stored=stored, refspec=refspec):
                 for dst in ("main", "maintopic"):

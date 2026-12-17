@@ -424,10 +424,10 @@ def push_target(push_args):
 def stored_refspec_applies(stored: str, refspecs) -> bool:
     """True if git uses the configured push refspec `stored` for a push naming
     `refspecs`: always when there are none, else only for one without a destination
-    (`topic`), which takes the destination and the '+' of the stored refspec whose
-    source matches it."""
+    (`topic`), which takes the destination and the '+' of a stored refspec whose
+    source is a full ref name (`refs/heads/topic`, not `topic` or `HEAD`) matching it."""
     source = stored.strip().lstrip("+").partition(":")[0]
-    return not refspecs or any(
+    return not refspecs or source.startswith("refs/") and any(
         fnmatch.fnmatchcase(prefix + ref, source)
         for ref in refspecs if ":" not in ref
         for prefix in ("", "refs/", "refs/heads/", "refs/tags/")
