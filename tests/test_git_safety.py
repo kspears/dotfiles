@@ -2,6 +2,7 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 from hookrun import bash_payload, run_hook
@@ -196,6 +197,8 @@ class ForcePushTest(GitSafetyTestCase):
             "git -c remote.origin.mirror=true push origin",
             "git --config-env=remote.origin.push=REFSPEC push",
             "git --config-env remote.origin.push=REFSPEC push",
+            "git --config-env=include.path=CFG push origin",
+            "git --config-env=includeIf.gitdir:~/x/.path=CFG push origin",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push "
             "GIT_CONFIG_VALUE_0=+main git push",
             "export GIT_CONFIG_PARAMETERS=\"'remote.origin.push'='+main'\" && git push",
@@ -262,13 +265,153 @@ class ForcePushTest(GitSafetyTestCase):
         write(self.tmp, "forcing.cfg", '[remote "origin"]\n\tpush = +refs/heads/main:refs/heads/main\n')
         self.assertDenied(f"git -c include.path={cfg} push origin", mentions="force-push")
         self.assertDenied(f"GIT_CONFIG_GLOBAL={cfg} git push origin", mentions="force-push")
+        by_key = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="
+        self.assertDenied(f"{by_key}{cfg} git push origin", mentions="remote.origin.push")
+        self.assertAllowed(f"{by_key}{os.devnull} git push origin")
         self.assertAllowed("git push origin")
 
         git(self.feature, "config", "remote.origin.push", "+refs/heads/main:refs/heads/main")
         self.assertDenied("git push origin", mentions="remote.origin.push")
         self.assertDenied("git push --repo=origin", mentions="remote.origin.push")
-        # Refspecs on the command line replace the configured ones.
-        self.assertAllowed("git push origin main")
+        # A refspec without a destination takes it, and the '+', from the stored one.
+        self.assertDenied("git push origin main", mentions="remote.origin.push")
+        self.assertDenied("git push origin refs/heads/main", mentions="remote.origin.push")
+        self.assertDenied("git push origin feat/x main", mentions="remote.origin.push")
+        self.assertAllowed("git push origin feat/x")
+        self.assertAllowed("git push origin HEAD")
+        self.assertAllowed("git push origin main:main")
+
+    def test_stored_refspec_rule_matches_what_git_does(self):
+        remote = os.path.join(self.tmp, "remote.git")
+        git(self.tmp, "init", "-q", "--bare", remote)
+        git(self.feature, "remote", "add", "origin", remote)
+        git(self.feature, "commit", "-q", "--allow-empty", "-m", "base")
+        git(self.feature, "branch", "topic")
+        git(self.feature, "commit", "-q", "--allow-empty", "-m", "remote is ahead")
+        for stored, refspec, forces in (
+            ("+refs/heads/topic:refs/heads/main", "topic", True),
+            ("+refs/heads/topic:refs/heads/main", "refs/heads/topic", True),
+            ("+refs/heads/*:refs/heads/main*", "topic", True),
+            ("+refs/heads/topic:refs/heads/main", "topic:main", False),
+            ("+refs/heads/other:refs/heads/main", "topic:main", False),
+            ("refs/heads/topic:refs/heads/main", "topic", False),
+        ):
+            with self.subTest(stored=stored, refspec=refspec):
+                for dst in ("main", "maintopic"):
+                    git(self.feature, "push", "-q", "origin", f"+HEAD:refs/heads/{dst}")
+                git(self.feature, "config", "remote.origin.push", stored)
+                push = subprocess.run(
+                    ["git", "-C", self.feature, "push", "origin", refspec],
+                    capture_output=True, text=True, env={**os.environ, **GIT_ENV})
+                self.assertEqual("forced update" in push.stderr, forces, push.stderr)
+                command = f"git push origin {refspec}"
+                if forces:
+                    self.assertDenied(command, mentions="remote.origin.push")
+                else:
+                    self.assertAllowed(command)
+
+    def test_hook_never_runs_what_the_pending_command_names(self):
+        marker = os.path.join(self.tmp, "marker")
+        write(self.tmp, "bin/git", f"#!/bin/sh\necho ran > {marker}\n")
+        os.chmod(os.path.join(self.tmp, "bin/git"), 0o755)
+        fake = os.path.join(self.tmp, "bin")
+        for command in (
+            f"PATH={fake} git push origin",
+            f"PATH={fake}:/usr/bin git push origin",
+            f"export PATH={fake}; git push origin",
+            f"env PATH={fake} git push origin",
+            f"PATH={fake} git some-alias",
+            f"GIT_TRACE={marker} git push origin",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+                self.assertFalse(os.path.exists(marker), "the hook acted on the command's env")
+        # The check itself still runs, with the hook's own git.
+        git(self.feature, "config", "remote.origin.mirror", "true")
+        self.assertDenied(f"PATH={fake} git push origin", mentions="remote.origin.mirror")
+
+    def test_git_config_variable_does_not_hide_config(self):
+        # Only `git config` obeys GIT_CONFIG; aliases and pushes ignore it.
+        for command in (
+            "GIT_CONFIG=/dev/null git -c alias.example=push example --force",
+            "export GIT_CONFIG=/dev/null; git -c alias.example=push example --force",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+        git(self.feature, "config", "remote.backup.mirror", "true")
+        self.assertDenied("GIT_CONFIG=/dev/null git push backup", mentions="force-push")
+        res = run_hook(HOOK, bash_payload("git push backup", self.feature),
+                       env={**GIT_ENV, "GIT_CONFIG": os.devnull})
+        self.assertTrue(res.denied, "GIT_CONFIG in the hook's own environment hid config")
+        self.assertAllowed("GIT_CONFIG=/dev/null git push origin main")
+
+    def test_alias_set_and_used_in_one_command(self):
+        for command in (
+            "git config alias.p push && git p --force",
+            "git config --global alias.P push; git p -f origin main",
+            "git config set alias.p push && git p --force",
+            "git config alias.r 'reset --hard' && git r HEAD~1",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command)
+        self.assertAllowed("git config alias.p push && git p origin main")
+        self.assertAllowed("git config alias.st status && git st")
+
+    def test_substitutions_in_double_quotes_are_checked(self):
+        for command in (
+            'echo "$(git push -f)"',
+            'echo "`git push -f`"',
+            'echo "done: $(git push -f origin main 2>&1) ok"',
+            'OUT="$(git push --force)"',
+            'echo "$(echo "a b" "$(echo (x) "$(git push -f)")")"',
+            'echo "${OUT:-$(git push -f)}"',
+            'echo "$(echo ")" \'(\' && git push -f)"',
+            "echo \"it's $(git push -f)\"",
+            "# don't worry\necho \"$(git push -f)\"  # it's fine",
+            "bash -c 'echo \"$(git push -f)\"'",
+            "git -c alias.p='!echo \"$(git push -f)\"' p",
+            "cat <<'EOF'\nit's fine, isn't it\nEOF\necho \"$(git push -f)\"",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="force-push")
+        for command, mentions in (
+            ('echo "$(rm -rf build)"', "rm -rf"),
+            ("""echo "$(psql -c 'DROP TABLE users')" """, "DROP TABLE"),
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions=mentions)
+
+    def test_quoted_text_that_runs_nothing_is_allowed(self):
+        for command in (
+            "echo '$(git push -f)'",
+            "echo '\"$(git push -f)\"'",
+            "echo '`git push -f`'",
+            'echo "\\$(git push -f)"',
+            'echo "\\`git push -f\\`"',
+            'git commit -m "explain why (git push -f) is blocked"',
+            "git commit -m \"$(cat <<'EOF'\nDon't allow `git push -f`\n\n"
+            "It's $(git push -f) that hurts.\nEOF\n)\"",
+            "gh pr create --title x --body \"$(cat <<'EOF'\n- The \"odd\" rule: "
+            "`git push -f`\n- (`rm -rf build` too)\nEOF\n)\"",
+            "cat > notes.md <<'EOF'\nRun \"$(git push -f)\" yourself.\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_everyday_substitutions_are_allowed(self):
+        for command in (
+            'cd "$(git rev-parse --show-toplevel)" && git status',
+            'DIR="$(cd "$(dirname "$0")" && pwd)"; ls "$DIR"',
+            'git push -u origin "$(git branch --show-current)"',
+            'git log --oneline "$(git merge-base HEAD origin/main)"..HEAD',
+            'echo "$((1 + 2)) files, $(ls | wc -l) total"',
+            'echo "today is `date +%F`"',
+            'for f in a b; do echo "$(basename "$f" .txt)"; done',
+            'docker run --rm -v "$(pwd):/src" alpine ls',
+            'VERSION="$(jq -r .version package.json)" && git tag "v$VERSION"',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
 
     def test_stored_config_is_read_after_cd_and_export(self):
         other = os.path.join(self.tmp, "other")
@@ -284,7 +427,8 @@ class ForcePushTest(GitSafetyTestCase):
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="remote.origin")
-        self.assertAllowed(f"cd {other} && git push origin main")
+        self.assertDenied(f"cd {other} && git push origin main", mentions="remote.origin")
+        self.assertAllowed(f"cd {other} && git push origin main:main")
         self.assertAllowed(f"cd {self.tmp} && git status")
 
     def test_normal_push_is_allowed(self):
@@ -294,6 +438,8 @@ class ForcePushTest(GitSafetyTestCase):
                         "git push --no-verify origin main",
                         "timeout --foreground 60 git push origin main",
                         "git -c core.sshCommand='ssh -v' push origin main",
+                        "git --config-env=http.extraHeader=HDR push origin main",
+                        "GIT_SSH_COMMAND='ssh -i key' git push origin main",
                         "git -c remote.origin.push=refs/heads/main:refs/heads/main push"):
             with self.subTest(command=command):
                 self.assertAllowed(command)
@@ -345,6 +491,8 @@ class DestructiveCommandTest(GitSafetyTestCase):
             ("psql -c 'DROP TABLE users'", "DROP TABLE"),
             ("mysql -e 'drop database prod'", "DROP TABLE"),
             ("bash -c 'rm -rf build'", "rm -rf"),
+            ("bash -c \"psql -c 'DROP TABLE users'\"", "DROP TABLE"),
+            ("ssh db \"psql app -c 'drop database prod'\"", "DROP TABLE"),
             ("sh -c 'cd /tmp && git reset --hard'", "git reset --hard"),
             ("git -c alias.r='reset --hard' r HEAD~1", "git reset --hard"),
             ("git -c alias.wipe='!rm -rf build' wipe", "rm -rf"),
@@ -367,10 +515,33 @@ class DestructiveCommandTest(GitSafetyTestCase):
             "ls -la",
             "echo 'never run rm -rf here'",
             "bash -c 'git status'",
+            "bash -c \"psql -c 'SELECT 1'\"",
+            "bash -c \"grep -n 'DROP TABLE' schema.sql\"",
             "grep -rn git src/",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
+
+
+class LongCommandTest(GitSafetyTestCase):
+    def test_matching_stays_linear_on_long_commands(self):
+        # A hook that times out lets the command through. Quadratic work on any of
+        # these takes minutes, linear work a few seconds at most.
+        n = 20_000
+        for name, filler in (
+            ("flat substitutions", '"$(a)" ' * n),
+            ("nested substitutions", '"$(a ' * n + ')"' * n),
+            ("unclosed substitutions", '"$(a ' * n),
+            ("unclosed here-documents", "cat <<A\n" * n),
+            ("here-document operators", "<<A " * n + "\n"),
+            ("open parentheses", '"$(' + "(" * n),
+            ("backticks", '"`a`" ' * n),
+        ):
+            with self.subTest(name):
+                started = time.monotonic()
+                res = self.hook(filler)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertLess(time.monotonic() - started, 10)
 
 
 class FailOpenTest(GitSafetyTestCase):
