@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Post-Bash hook: replace secret-shaped values in tool output before Claude sees it.
+"""Post-tool hook for Bash, Read and Grep: replace secret-shaped values in tool
+output before Claude sees it.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
@@ -8,6 +9,10 @@ matched, returns the redacted response as `hookSpecificOutput.updatedToolOutput`
 response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage, and
 the rest): the docs warn that a replacement in another shape can let the original
 through.
+
+As a PreToolUse hook on Write it guards the other direction: Claude has seen a
+file with [REDACTED] in place of its secrets, and writing that text back over the
+file would replace the real values. Such a Write is denied (see guard_write).
 
 Output too large to show inline is saved to a tool-results file before this hook
 runs, and Claude is given its path. That file is redacted in place too (see
@@ -35,7 +40,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, read_payload  # noqa: E402
+from _hookio import allow, deny, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 # Largest saved output this hook rewrites. Claude Code's tools reference says a saved
@@ -55,6 +60,17 @@ ENV_ASSIGN = re.compile(
 # the host. The scheme is capped in length so a long run of `a.a.a.` stays linear.
 URL_PASSWORD = re.compile(
     r"\b([a-z][a-z0-9+.-]{0,31}://[^\s:/@\"']+:)([^\s/\"']+)(@)", re.I
+)
+
+# The quoted form of a .env line: `NAME="value"`, `export NAME='value'`. Unlike the
+# unquoted form it needs a bare `=`, a start after a line break, whitespace or `:`
+# (the `file:line:` grep prints), and nothing after the closing quote but a comment.
+# So code such as `SORT_KEY = "name"`, `f(sort_key="name")` or `sort_key="name",`
+# is left alone.
+QUOTED_ASSIGN = re.compile(
+    r"(?:^|(?<=[\s:]))([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)"
+    r"|PGPASSWORD)=(?:\"([^\"\n]+)\"|'([^'\n]+)')(?=[ \t\r]*(?:#[^\n]*)?$)",
+    re.I | re.M,
 )
 
 # A whole value that refers to a secret instead of holding one: a shell substitution
@@ -110,6 +126,15 @@ def redact_text(text: str) -> tuple[str, bool]:
         count += 1
         return f"{name}{eq}{REDACTED}"
 
+    def quoted(m: re.Match) -> str:
+        nonlocal count
+        name, double, single = m.groups()
+        if REFERENCE.fullmatch(double or single):
+            return m.group(0)
+        count += 1
+        q = '"' if double else "'"
+        return f"{name}={q}{REDACTED}{q}"
+
     def url(m: re.Match) -> str:
         nonlocal count
         if REFERENCE.fullmatch(m.group(2)):
@@ -120,6 +145,7 @@ def redact_text(text: str) -> tuple[str, bool]:
     # Key blocks first: a key stored as the value of a NAME= assignment would
     # otherwise lose only its first word to the assignment rule.
     text, count = redact_pem(text)
+    text = QUOTED_ASSIGN.sub(quoted, text)
     text = ENV_ASSIGN.sub(assignment, text)
     text = URL_PASSWORD.sub(url, text)
     for pat in SHAPE_PATTERNS:
@@ -187,8 +213,39 @@ def redact_saved_output(resp) -> None:
         return
 
 
+def guard_write(env: dict) -> None:
+    """Deny a Write whose content has REDACTED in it over a file that does not.
+
+    That content was most likely copied from redacted output, and would replace
+    the file's real secrets with the placeholder. An Edit needs no guard: its
+    old_string must match the file, so one copied from redacted output fails.
+    """
+    tool_input = env.get("tool_input")
+    if not isinstance(tool_input, dict):
+        allow()
+    content, path = tool_input.get("content"), tool_input.get("file_path")
+    if not isinstance(content, str) or REDACTED not in content or not isinstance(path, str):
+        allow()
+    try:
+        if os.path.getsize(path) > MAX_SAVED_BYTES:
+            allow()
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            if REDACTED in f.read():
+                allow()
+    except OSError:
+        allow()  # a new file, or one this hook cannot read
+    deny(
+        f"The content has {REDACTED} where {path} has real values: it was copied "
+        "from output with its secrets redacted, and writing it would replace them. "
+        "Change only the lines that need it with Edit.",
+        "blocked by redaction guard: ",
+    )
+
+
 def main() -> None:
     env = read_payload()  # fail open on a malformed envelope
+    if env.get("hook_event_name") == "PreToolUse":
+        guard_write(env)
 
     resp = env.get("tool_response")
     if resp is None:

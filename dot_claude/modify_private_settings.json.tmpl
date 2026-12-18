@@ -32,9 +32,10 @@ def agent_status(state):
 hooks = {
     "PreToolUse": [
         {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), command("git-safety.py")]},
+        {"matcher": "Write", "hooks": [command("redact-secrets.py")]},
     ],
     "PostToolUse": [
-        {"matcher": "Bash", "hooks": [command("redact-secrets.py")]},
+        {"matcher": "Bash|Read|Grep", "hooks": [command("redact-secrets.py")]},
     ],
     "Stop": [{"hooks": [agent_status("waiting")]}],
     "Notification": [{"hooks": [agent_status("waiting")]}],
@@ -120,8 +121,19 @@ allow = [
 {{ end -}}
 ]
 
+# Files that hold secrets. Claude Code applies Read rules to Grep and Glob too, and
+# `//` anchors a pattern at the filesystem root, so `//**/` matches the name in any
+# folder; a plain `**/` matches only inside the session's own folders. A deny rule
+# takes no exceptions, so `.env.example` is denied too: read a template with `cat`,
+# which the secret-dump hook allows. Mirrored for Bash in block-secret-dumps.py.
+secret_files = [
+    ".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    ".netrc", ".aws/credentials", "credentials.json",
+]
+deny = ["Read(//**/" + name + ")" for name in secret_files]
+
 managed = {
-    "permissions": {"allow": allow},
+    "permissions": {"allow": allow, "deny": deny},
     "hooks": hooks,
     "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"},
     "effortLevel": "high",

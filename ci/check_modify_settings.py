@@ -70,6 +70,10 @@ def main() -> None:
         if env != {"CLAUDE_CODE_SUBAGENT_MODEL": SUBAGENT_MODEL}:
             sys.exit(f"env subagent model not set for input {stdin!r}: {env!r}")
 
+    deny = merged["permissions"].get("deny", [])
+    if "Read(//**/.env)" not in deny or "Read(//**/.env.*)" not in deny:
+        sys.exit(f"permissions.deny should keep Claude from reading .env files: {deny!r}")
+
     for cmd in commands(merged):
         exe = cmd.split()[0]
         path = os.path.join(dest, exe[2:]) if exe.startswith("~/") else exe

@@ -1,4 +1,5 @@
 """Behavior tests for dot_claude/hooks/executable_block-secret-dumps.py."""
+import time
 import unittest
 
 from hookrun import bash_payload, run_hook
@@ -124,6 +125,26 @@ DENIED = [
     ("ssh web1 printenv", "printenv"),
     ("ssh -p 2222 web1 env", "printenv"),
     ("ssh web1 'env | sort'", "printenv"),
+    # Files that hold secrets, printed by name.
+    ("cat .env", "holds secrets"),
+    ("cat ./app/.env.local", "holds secrets"),
+    ("head -n 5 /srv/app/.env.production", "holds secrets"),
+    ("sudo cat /etc/app/.env", "holds secrets"),
+    ("grep API .env", "holds secrets"),
+    ("rg -n TOKEN config/.env.staging", "holds secrets"),
+    ("cat .env | sort", "holds secrets"),
+    ("bash -c 'cat .env'", "holds secrets"),
+    ("cat '.env'", "holds secrets"),
+    ("cat < .env", "holds secrets"),
+    ("sort <.env.local", "holds secrets"),
+    ("cat ~/.ssh/id_ed25519", "holds secrets"),
+    ("less ~/.ssh/id_rsa", "holds secrets"),
+    ("cat certs/server.key", "holds secrets"),
+    ("base64 tls/private.pem", "holds secrets"),
+    ("cat ~/.netrc", "holds secrets"),
+    ("cat ~/.aws/credentials", "holds secrets"),
+    ("tail credentials.json", "holds secrets"),
+    ("diff .env .env.example", "holds secrets"),
 ]
 
 ALLOWED = [
@@ -226,6 +247,22 @@ ALLOWED = [
     "ls -la src/* | head",
     "cat /proc/cpuinfo; ls *",
     "cat > v_test.go <<'EOF'\nfunc TestX(t *testing.T) { _ = a * b }\nEOF",
+    # Templates, reads that do not print the values, and other names.
+    "cat .env.example",
+    "cat app/.env.sample",
+    "head .env.local.template",
+    "cut -d= -f1 .env",
+    "sed -i '' 's/^DEBUG=.*/DEBUG=1/' .env",
+    "ls -la .env",
+    "test -f .env && echo present",
+    "cp .env.example .env",
+    "cat ~/.ssh/id_ed25519.pub",
+    "cat README.env.md",
+    "cat .envrc",
+    "cat src/environment.ts",
+    "cat < input.txt",
+    "cat <<EOF > notes.txt\nsee .env.example\nEOF",
+    "cat dot_claude/hooks/executable_block-secret-dumps.py",
 ]
 
 
@@ -251,6 +288,17 @@ class BlockSecretDumpsTest(unittest.TestCase):
                         "ssh h " + "kubectl exec pod -- " * 20000 + "uptime"):
             with self.subTest(command=command[:40]):
                 res = run_hook(HOOK, bash_payload(command))
+                self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
+    def test_long_commands_finish_quickly(self):
+        # Each matcher must stay linear: a hook that times out lets the command through.
+        for label, command in (("redirects", "cat " + "< x " * 100000),
+                               ("names", "cat " + "a/.env.example " * 40000),
+                               ("hints", ".key" * 100000)):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertLess(time.monotonic() - start, 5)
                 self.assertEqual(res.returncode, 0, res.stderr[-300:])
 
     def test_malformed_envelopes_are_allowed(self):

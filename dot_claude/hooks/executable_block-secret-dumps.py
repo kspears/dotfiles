@@ -272,6 +272,58 @@ def reads_proc_environ(text: str) -> bool:
     return bool(PATH_ENVIRON.search(text) or (PROC.search(text) and ENVIRON_WORD.search(text)))
 
 
+# --- secret files (argv-based, plus input redirects) -------------------------------
+# The Bash side of the Read deny rules in modify_private_settings.json.tmpl: a
+# command that prints a file, given the file by name. Templates such as
+# `.env.example` stay readable, and so does a command that reads without printing
+# the values, such as `cut -d= -f1 .env` or `sed -i ... .env`.
+ENV_TEMPLATES = {"example", "sample", "template", "dist"}
+SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
+READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
+           "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
+           "sort"}
+# A word that may name a secret file: the argv rules are skipped without one.
+SECRET_HINT = re.compile(r"\.env|\.pem|\.key|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|credentials")
+INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([^\s;&|<>()]+)")
+
+
+def is_secret_file(word: str) -> bool:
+    word = word.strip("'\"")
+    name = word.rsplit("/", 1)[-1]
+    if name == ".env" or name.startswith(".env."):
+        return name.rsplit(".", 1)[-1] not in ENV_TEMPLATES
+    return (name.endswith((".pem", ".key")) or name in SECRET_NAMES
+            or word.endswith(".aws/credentials"))
+
+
+def prints_secret_file(argvs) -> bool:
+    """A reader as the command, or after a wrapper (`sudo cat .env`), with a secret
+    file among its arguments."""
+    for argv in argvs:
+        lead = lead_index(argv)
+        if lead == len(argv):
+            continue
+        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
+        for i in range(lead, len(argv)):
+            if command_name(argv[i]) in READERS and (i == lead or wrapped):
+                if any(is_secret_file(a) for a in argv[i + 1:]):
+                    return True
+                break
+    return False
+
+
+def redirects_secret_file(text: str) -> bool:
+    """`cat < .env`: the argv split drops a redirection's target, so check it here."""
+    return any(is_secret_file(m.group(1)) for m in INPUT_REDIRECT.finditer(text))
+
+
+SECRET_FILE_REASON = (
+    "This prints a file that holds secrets (.env, a private key, .netrc, cloud "
+    "credentials). List the names with `cut -d= -f1 .env`, read a template such as "
+    "`.env.example`, or ask the user for the one value needed."
+)
+
+
 KUBECTL_REASON = (
     "`kubectl get secret -o yaml/json` prints base64-encoded secret values. "
     "For existence checks use `kubectl get secret <name>` without -o; for a "
@@ -322,6 +374,7 @@ TEXT_RULES = [
         "environment including secrets. Inspect specific values via the "
         "application, not the shell.",
     ),
+    (redirects_secret_file, SECRET_FILE_REASON),
 ]
 
 # (matcher(argvs) -> bool, deny reason): run on each simple command's argv, so a
@@ -333,6 +386,7 @@ ARGV_RULES = [
         "`ps e` / `ps -E` print every process's environment, including secret env "
         "vars. Use `ps aux`, `ps -ef` or `ps -o pid,command` instead.",
     ),
+    (prints_secret_file, SECRET_FILE_REASON),
 ]
 
 
@@ -354,11 +408,13 @@ def main() -> None:
         if any(matches(t) for t in texts):
             deny(reason, PREFIX)
 
-    # The argv rules only fire on a kubectl or ps word. Splitting drops only quotes
-    # and backslashes from inside a word, so a command without those names once
-    # quotes and backslashes are removed has nothing for them: skip the split.
+    # The argv rules only fire on a kubectl or ps word or a secret file's name.
+    # Splitting drops only quotes and backslashes from inside a word, so a command
+    # without those once quotes and backslashes are removed has nothing for them:
+    # skip the split.
     bare = cmd.translate({ord('"'): None, ord("'"): None, ord("\\"): None})
-    if "kubectl" not in bare and not re.search(r"\bps\b", bare):
+    if ("kubectl" not in bare and not re.search(r"\bps\b", bare)
+            and not SECRET_HINT.search(bare)):
         return
     argvs = list(command_argvs(cmd))
     for matches, reason in ARGV_RULES:
