@@ -171,6 +171,21 @@ class RedactSecretsTest(unittest.TestCase):
                     with open(path) as f:
                         self.assertEqual(f.read(), AWS_KEY)
 
+    def test_symlinks_out_of_the_saved_folder_are_not_followed(self):
+        with tempfile.TemporaryDirectory() as config, tempfile.TemporaryDirectory() as other:
+            folder = os.path.join(config, "projects", "p", "s", "tool-results")
+            os.makedirs(folder)
+            victim = os.path.join(other, "victim.txt")
+            with open(victim, "w") as f:
+                f.write(AWS_KEY)
+            link = os.path.join(folder, "out.txt")
+            os.symlink(victim, link)
+            response = {**bash_response("clean"), "persistedOutputPath": link}
+            run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+            with open(victim) as f:
+                self.assertEqual(f.read(), AWS_KEY)
+            self.assertTrue(os.path.islink(link))
+
     def test_the_bash_output_shape_is_kept(self):
         new = self.replacement(bash_response("a " + AWS_KEY, "b " + GITHUB_PAT))
         self.assertEqual(new, bash_response("a " + REDACTED, "b " + REDACTED))

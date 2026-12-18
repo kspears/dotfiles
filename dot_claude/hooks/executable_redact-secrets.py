@@ -38,8 +38,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
-# Largest saved output this hook rewrites. Claude Code caps a saved Bash output at
-# 64 MiB; reading one takes about 5 s here, well inside the hook timeout.
+# Largest saved output this hook rewrites. Claude Code's tools reference says a saved
+# output is truncated past 64 MiB; redacting one takes about 5 s, inside the timeout.
 MAX_SAVED_BYTES = 64 * 1024 * 1024
 
 # NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`

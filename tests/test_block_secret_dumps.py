@@ -98,6 +98,9 @@ DENIED = [
     ("container exec web ps eww", "`ps e`"),
     ("crictl exec -it abc123 ps e", "`ps e`"),
     ("lxc exec c1 -- ps eww", "`ps e`"),
+    ("crictl -r unix:///run/c.sock exec abc123 ps e", "`ps e`"),
+    ("docker exec a docker exec b ps e", "`ps e`"),
+    ("ps -Cu e", "`ps e`"),
     ("incus exec c1 --user 0 -- ps e", "`ps e`"),
     # kubectl's other subcommands don't hide a wrapped ps.
     ("sudo kubectl debug pod -it --image=busybox -- ps e", "`ps e`"),

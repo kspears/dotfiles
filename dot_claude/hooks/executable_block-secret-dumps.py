@@ -150,7 +150,8 @@ EXEC_VALUE_FLAGS = KUBECTL_VALUE_FLAGS | {
     "--index", "--file", "-H", "--host", "--config", "-p", "--project-name", "--profile",
     "--project-directory", "--pod-running-timeout", "-l", "--log-level", "--tlscacert",
     "--tlscert", "--tlskey", "--ansi", "--connection", "--url", "--identity",
-    "--progress", "--parallel",
+    "--progress", "--parallel", "-r", "--runtime-endpoint", "--image-endpoint",
+    "--project",
 }
 # Short options among those, which end a cluster such as `-itu root`.
 EXEC_SHORT_VALUE = {f[1] for f in EXEC_VALUE_FLAGS if len(f) == 2}
@@ -176,14 +177,18 @@ def ps_args_show_env(args) -> bool:
             letters, env, takes_value = arg, "eE", PS_BSD_ARG
         else:
             continue
+        macos_flag = False
         for j, c in enumerate(letters):
             if c in env:
                 return True
             last = j == len(letters) - 1
             if c in takes_value:
                 if env == "E" and c in PS_DASH_MACOS_FLAG and not last:
+                    macos_flag = True
                     continue
-                skip = last  # value is the next word
+                # The value is the next word, unless -C took the rest of this word
+                # as its value, as procps reads it (`ps -Cu e`): then check it.
+                skip = last and not macos_flag
                 break
     return False
 
