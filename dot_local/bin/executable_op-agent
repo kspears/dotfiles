@@ -1,0 +1,49 @@
+#!/bin/sh
+# op-agent — run `op` as the 1Password service account whose token is in the
+# login Keychain, so agents and scripts read their vault with no desktop-app
+# prompt. The account sees only the vaults granted to it; everything else
+# stays behind the 1Password app and Touch ID.
+#
+# Store or rotate the token (copy it from 1Password first):
+#   security add-generic-password -U -a "$USER" -s op-service-account -w "$(pbpaste)"
+# Don't use the interactive `-w` prompt: it silently truncates at 128
+# characters, and service account tokens are far longer.
+#
+# For `op run`, the token is removed from the child's environment so the
+# wrapped program (often third-party code) gets only the resolved secrets.
+set -eu
+
+PATH="$PATH:/opt/homebrew/bin"
+
+token=$(security find-generic-password -a "$USER" -s op-service-account -w 2>/dev/null) || {
+	echo "op-agent: no Keychain item 'op-service-account'. Store the token with:" >&2
+	echo "  security add-generic-password -U -a \"\$USER\" -s op-service-account -w \"\$(pbpaste)\"" >&2
+	exit 1
+}
+export OP_SERVICE_ACCOUNT_TOKEN="$token"
+unset token
+
+if [ "${1:-}" != run ]; then
+	exec op "$@"
+fi
+
+# Rebuild `op run [opts] -- cmd...` as `op run [opts] -- env -u OP_SERVICE_ACCOUNT_TOKEN cmd...`.
+n=$#
+i=0
+seen=0
+for arg in "$@"; do
+	i=$((i + 1))
+	if [ "$seen" -eq 0 ] && [ "$arg" = -- ]; then
+		seen=1
+		set -- "$@" -- env -u OP_SERVICE_ACCOUNT_TOKEN
+	else
+		set -- "$@" "$arg"
+	fi
+	[ "$i" -eq "$n" ] && break
+done
+shift "$n"
+[ "$seen" -eq 1 ] || {
+	echo "op-agent: 'op run' needs '--' before the command to run" >&2
+	exit 2
+}
+exec op "$@"
