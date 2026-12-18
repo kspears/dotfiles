@@ -63,8 +63,13 @@ run)
 				usage "write '$arg' as $arg=value" ;;
 			--env-file=*)
 				f=${arg#--env-file=}
-				# A regular file reads the same for the check as for op; a FIFO need not.
+				# grep reads the file before op does, so both must open it fresh: a FIFO
+				# or a /dev/stdin or /dev/fd/N path (whose offset grep would move to the
+				# end) would give op different or empty contents.
 				[ -f "$f" ] && [ -r "$f" ] || usage "env file '$f' must be a readable regular file"
+				case $(/bin/realpath -- "$f") in
+				/dev/*) usage "env file '$f' must be a real file, not a /dev path" ;;
+				esac
 				g=0
 				/usr/bin/grep -q -e OP_SERVICE_ACCOUNT_TOKEN -- "$f" || g=$?
 				case $g in
