@@ -32,7 +32,7 @@ def agent_status(state):
 hooks = {
     "PreToolUse": [
         {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), command("git-safety.py")]},
-        {"matcher": "Write", "hooks": [command("redact-secrets.py")]},
+        {"matcher": "Write|Edit|NotebookEdit", "hooks": [command("redact-secrets.py")]},
     ],
     "PostToolUse": [
         {"matcher": "Bash|Read|Grep", "hooks": [command("redact-secrets.py")]},
@@ -121,13 +121,17 @@ allow = [
 {{ end -}}
 ]
 
-# Files that hold secrets. Claude Code applies Read rules to Grep and Glob too, and
-# `//` anchors a pattern at the filesystem root, so `//**/` matches the name in any
-# folder; a plain `**/` matches only inside the session's own folders. A deny rule
-# takes no exceptions, so `.env.example` is denied too: read a template with `cat`,
-# which the secret-dump hook allows. Mirrored for Bash in block-secret-dumps.py.
+# Files that hold secrets. Claude Code applies a Read deny rule to Grep, Glob and
+# Edit as well, and to Bash commands such as `cat` that read the file. `//` anchors a
+# pattern at the filesystem root, so `//**/` matches the name in any folder; a plain
+# `**/` matches only inside the session's own folders. A deny rule takes no
+# exceptions, so the .env variants are named, which leaves templates such as
+# `.env.example` readable and editable. A pattern also matches a folder of that
+# name, such as a virtualenv called `.env`. Mirrored in block-secret-dumps.py.
 secret_files = [
-    ".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    ".env", ".env.local", ".env.*.local", ".env.development", ".env.dev", ".env.test",
+    ".env.staging", ".env.production", ".env.prod", ".dev.vars",
+    "*.pem", "*.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
     ".netrc", ".aws/credentials", "credentials.json",
 ]
 deny = ["Read(//**/" + name + ")" for name in secret_files]

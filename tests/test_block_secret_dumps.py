@@ -163,6 +163,8 @@ DENIED = [
     ("jq . credentials.json", "holds secrets"),
     ("paste .env", "holds secrets"),
     ("grep -eTOKEN .env", "holds secrets"),
+    ("cat .dev.vars", "holds secrets"),
+    ("cat config/.env.production.local", "holds secrets"),
 ]
 
 ALLOWED = [
@@ -294,6 +296,9 @@ ALLOWED = [
     "jq '.env' package.json",
     "if [ -f .env ]; then echo present; fi",
     "cat .env.EXAMPLE",
+    # Names the Read deny rules leave out are left out here too.
+    "cat .env.qa",
+    "cat .dev.vars.example",
     "python3 - <<'EOF'\nfiles = [x < \".env.local\", y]\nEOF",
 ]
 

@@ -273,12 +273,14 @@ def reads_proc_environ(text: str) -> bool:
 
 
 # --- secret files (argv-based, plus input redirects) -------------------------------
-# The Bash side of the Read deny rules in modify_private_settings.json.tmpl: a
-# command that prints a file, given the file by name. Templates such as
-# `.env.example` stay readable, and so does a command that reads without printing
+# The Bash side of the Read deny rules in modify_private_settings.json.tmpl, with the
+# same names: a command that prints a file, given the file by name. Claude Code
+# applies those rules to some Bash readers itself; this covers the rest. Templates
+# such as `.env.example` stay readable, and so does a command that reads without printing
 # the values, such as `cut -d= -f1 .env`, `sed -i ... .env` or `grep -c NAME .env`.
-ENV_TEMPLATES = {"example", "sample", "template", "dist"}
-SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
+SECRET_NAMES = {".env", ".env.local", ".env.development", ".env.dev", ".env.test",
+                ".env.staging", ".env.production", ".env.prod", ".dev.vars",
+                "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
 READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
            "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
            "sort", "paste", "jq", "sed"}
@@ -296,7 +298,8 @@ QUIET_SHORT = {"grep": "cqlL", "egrep": "cqlL", "fgrep": "cqlL", "rg": "cql", "a
 QUIET_LONG = {"--count", "--quiet", "--silent", "--files-with-matches",
               "--files-without-match", "--files-without-matches", "--brief"}
 # A word that may name a secret file: the argv rules are skipped without one.
-SECRET_HINT = re.compile(r"\.env|\.pem|\.key|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|credentials")
+SECRET_HINT = re.compile(
+    r"\.env|\.dev\.vars|\.pem|\.key|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|credentials")
 # `< file`, with the file a plain path, quoted or not, and then the end of the word,
 # so `x < ".env.local",` in the body of a here-document is not read as a redirect.
 INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([\"']?)([\w./~@+$-]+)\1(?=[\s;&|)]|$)")
@@ -305,9 +308,8 @@ INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([\"']?)([\w./~@+$-]+)\1(?=[\s;&|)]|$
 def is_secret_file(word: str) -> bool:
     word = word.strip("'\"")
     name = word.rsplit("/", 1)[-1]
-    if name == ".env" or name.startswith(".env."):
-        return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
-    return (name.endswith((".pem", ".key")) or name in SECRET_NAMES
+    return (name in SECRET_NAMES or name.endswith((".pem", ".key"))
+            or (name.startswith(".env.") and name.endswith(".local"))
             or word.endswith(".aws/credentials"))
 
 
@@ -360,7 +362,7 @@ def redirects_secret_file(text: str) -> bool:
 
 
 SECRET_FILE_REASON = (
-    "This prints a file that holds secrets (.env, a private key, .netrc, cloud "
+    "This prints a file that holds secrets (.env, .dev.vars, a private key, .netrc, cloud "
     "credentials). List the names with `cut -d= -f1 .env`, read a template such as "
     "`.env.example`, or ask the user for the one value needed."
 )

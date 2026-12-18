@@ -31,8 +31,8 @@ PGP = (
 )
 
 
-def post(response):
-    return {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": response}
+def post(response, tool="Bash"):
+    return {"hook_event_name": "PostToolUse", "tool_name": tool, "tool_response": response}
 
 
 def bash_response(stdout, stderr=""):
@@ -41,10 +41,10 @@ def bash_response(stdout, stderr=""):
 
 
 class RedactSecretsTest(unittest.TestCase):
-    def replacement(self, response):
+    def replacement(self, response, tool="Bash"):
         """The updatedToolOutput the hook returns, checked against the strict
         envelope: the harness ignores one it does not recognise."""
-        res = run_hook(HOOK, post(response))
+        res = run_hook(HOOK, post(response, tool))
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.output
         self.assertIsNotNone(out, "expected a replacement, hook printed nothing")
@@ -54,8 +54,8 @@ class RedactSecretsTest(unittest.TestCase):
         self.assertEqual(spec["hookEventName"], "PostToolUse")
         return spec["updatedToolOutput"]
 
-    def assertRedacted(self, response, secret, keeps=()):
-        new = self.replacement(response)
+    def assertRedacted(self, response, secret, keeps=(), tool="Bash"):
+        new = self.replacement(response, tool)
         text = json.dumps(new)
         self.assertNotIn(secret, text)
         self.assertIn(REDACTED, text)
@@ -120,6 +120,7 @@ class RedactSecretsTest(unittest.TestCase):
             ('+API_TOKEN="', '"'),                   # a diff
             ('-API_TOKEN="', '"'),
             ('config.sh-12-API_TOKEN="', '"'),       # grep context
+            ('export API_' + 'TOKEN="', '";'),
         ):
             with self.subTest(before=before):
                 new = self.assertRedacted(bash_response(before + value + after), value)
@@ -135,24 +136,33 @@ class RedactSecretsTest(unittest.TestCase):
             'API_KEY="${API_KEY}"',
             'API_KEY="<your-key-here>"',
             'API_KEY=""',
+            'local sort_key="$1"',
+            'SSH_KEY="$HOME/.ssh/id_ed25519"',
+            'DB_PASSWORD="${DB_PASSWORD:-changeme}"',
         ):
             with self.subTest(text=text):
                 res = run_hook(HOOK, post(bash_response(text)))
                 self.assertTrue(res.allowed, res.stdout)
 
-    def test_read_and_grep_output_is_redacted_in_its_own_shape(self):
-        value = "fake" + "-value-12345"
+    def test_read_and_grep_redact_only_secret_shapes(self):
+        # Code keeps its NAME=value lines, so Claude sees and can edit it as it is.
+        code = ("id = Column(Integer, primary_" + "key=True)\n"
+                "client = OpenAI(api_" + "key=api_key)\n"
+                'export API_' + 'TOKEN="' + "fake" + '-value-12345"\n')
         read = {"type": "text", "file": {
-            "filePath": "/repo/config/settings.sh",
-            "content": f'export API_TOKEN="{value}"\nDEBUG=1\n',
-            "numLines": 2, "startLine": 1, "totalLines": 2}}
-        new = self.assertRedacted(read, value)
-        self.assertEqual(new["file"]["content"], f'export API_TOKEN="{REDACTED}"\nDEBUG=1\n')
-        self.assertEqual(new["file"]["numLines"], 2)
+            "filePath": "/repo/app/models.py", "content": code + f"aws = '{AWS_KEY}'\n",
+            "numLines": 4, "startLine": 1, "totalLines": 4}}
+        new = self.assertRedacted(read, AWS_KEY, tool="Read")
+        self.assertEqual(new["file"]["content"], code + f"aws = '{REDACTED}'\n")
+        self.assertEqual(new["file"]["numLines"], 4)
         grep = {"mode": "content", "numFiles": 1, "filenames": [],
-                "content": f'config/settings.sh:1:export API_TOKEN="{value}"', "numLines": 1}
-        new = self.assertRedacted(grep, value)
+                "content": f"app/ci.sh:1:TOKEN={GITHUB_PAT}", "numLines": 1}
+        new = self.assertRedacted(grep, GITHUB_PAT, tool="Grep")
         self.assertEqual(set(new), set(grep))
+        for tool in ("Read", "Grep"):
+            with self.subTest(tool=tool):
+                res = run_hook(HOOK, post({"type": "text", "file": {"content": code}}, tool))
+                self.assertTrue(res.allowed, res.stdout)
 
     def test_url_passwords_keep_the_rest_of_the_url(self):
         for url, password in (
@@ -321,6 +331,31 @@ class RedactSecretsTest(unittest.TestCase):
         return run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": "Write",
                                "tool_input": {"file_path": path, "content": content}})
 
+    def test_edits_that_copy_redacted_text_in_are_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "client.py")
+            with open(path, "w") as f:
+                f.write(f"us = OpenAI(api_key='{OPENAI}')\n")
+            notebook = os.path.join(tmp, "nb.ipynb")
+            with open(notebook, "w") as f:
+                cell = "openai.api_" + "key = " + repr(OPENAI)
+                json.dump({"cells": [{"source": [cell]}]}, f)
+            for tool, tool_input in (
+                ("Edit", {"file_path": path, "old_string": "us = ",
+                          "new_string": f"eu = OpenAI(api_key='{REDACTED}')\nus = "}),
+                ("NotebookEdit", {"notebook_path": notebook, "cell_id": "c1",
+                                  "new_source": f"openai.api_key = '{REDACTED}'"}),
+            ):
+                with self.subTest(tool=tool):
+                    res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                          "tool_input": tool_input})
+                    self.assertTrue(res.denied, res.stdout + res.stderr)
+                    self.assertIn("redacted", res.reason)
+            res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                                  "tool_input": {"file_path": path, "old_string": "us",
+                                                 "new_string": "us_east"}})
+            self.assertTrue(res.allowed, res.stdout + res.stderr)
+
     def test_writing_redacted_text_over_real_values_is_denied(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "settings.sh")
@@ -328,7 +363,7 @@ class RedactSecretsTest(unittest.TestCase):
                 f.write('export API_TOKEN="' + "fake" + '-value-12345"\n')
             res = self.write(path, f'export API_TOKEN="{REDACTED}"\nexport DEBUG=1\n')
             self.assertTrue(res.denied, res.stdout + res.stderr)
-            self.assertIn("Edit", res.reason)
+            self.assertIn("redacted", res.reason)
 
     def test_other_writes_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
