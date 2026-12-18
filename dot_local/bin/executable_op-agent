@@ -17,11 +17,12 @@
 # that names OP_SERVICE_ACCOUNT_TOKEN is refused, because op expands variables
 # in env files from its own environment, which holds the token.
 #
-# What this does and doesn't protect: for `op run`, the token is removed from
-# the child's environment, so a wrapped program (often third-party code) can't
-# leak it by accident through an env dump or crash log. It is not a boundary
-# against hostile code running as you: any such process can read the Keychain
-# item itself. Grant the service account only what you'd accept that for.
+# What this does and doesn't protect: it keeps a careless caller or a wrapped
+# program (often third-party code) from leaking the token by accident, through
+# an env dump, a crash log or a debug trace. It is not a boundary against
+# hostile code running as you, which can read the Keychain item itself, or
+# plant a shell function or a template that makes op print it. Grant the
+# service account only what you'd accept that for.
 set -eu
 # Never trace: `sh -x op-agent` would print the token.
 set +x
@@ -62,10 +63,15 @@ run)
 				usage "write '$arg' as $arg=value" ;;
 			--env-file=*)
 				f=${arg#--env-file=}
-				[ -r "$f" ] || usage "can't read env file '$f'"
-				if /usr/bin/grep -q OP_SERVICE_ACCOUNT_TOKEN "$f"; then
-					usage "env file '$f' names OP_SERVICE_ACCOUNT_TOKEN, which op would expand to the token"
-				fi
+				# A regular file reads the same for the check as for op; a FIFO need not.
+				[ -f "$f" ] && [ -r "$f" ] || usage "env file '$f' must be a readable regular file"
+				g=0
+				/usr/bin/grep -q -e OP_SERVICE_ACCOUNT_TOKEN -- "$f" || g=$?
+				case $g in
+				0) usage "env file '$f' names OP_SERVICE_ACCOUNT_TOKEN, which op would expand to the token" ;;
+				1) ;;
+				*) usage "couldn't check env file '$f' (grep exit $g)" ;;
+				esac
 				set -- "$@" "$arg"
 				;;
 			-) usage "'-' before '--': put the command after '--'" ;;
