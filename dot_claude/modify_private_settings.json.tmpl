@@ -120,8 +120,18 @@ allow = [
 {{ end -}}
 ]
 
+# Always ask, whatever the allow list says: an apply changes live infrastructure,
+# and op-agent hands the iac Cloudflare token over without a 1Password prompt, so
+# this is the only gate left on it.
+ask = [
+    "Bash(make apply)",
+    "Bash(make apply *)",
+    "Bash(tofu apply)",
+    "Bash(tofu apply *)",
+]
+
 managed = {
-    "permissions": {"allow": allow},
+    "permissions": {"allow": allow, "ask": ask},
     "hooks": hooks,
     "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"},
     "effortLevel": "high",
