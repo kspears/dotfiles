@@ -70,6 +70,15 @@ def main() -> None:
         if env != {"CLAUDE_CODE_SUBAGENT_MODEL": SUBAGENT_MODEL}:
             sys.exit(f"env subagent model not set for input {stdin!r}: {env!r}")
 
+    deny = merged["permissions"].get("deny", [])
+    for name in (".env", ".env.local", ".env.production", ".dev.vars", "*.pem",
+                 "id_ed25519", ".aws/credentials"):
+        if f"Read(//**/{name})" not in deny:
+            sys.exit(f"permissions.deny should keep Claude from reading {name}: {deny!r}")
+    # A deny rule also blocks Edit and `cat`, so a wildcard would lock out templates.
+    if "Read(//**/.env.*)" in deny:
+        sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
+
     for cmd in commands(merged):
         exe = cmd.split()[0]
         path = os.path.join(dest, exe[2:]) if exe.startswith("~/") else exe

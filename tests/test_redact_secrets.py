@@ -32,8 +32,8 @@ PGP = (
 )
 
 
-def post(response):
-    return {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": response}
+def post(response, tool="Bash"):
+    return {"hook_event_name": "PostToolUse", "tool_name": tool, "tool_response": response}
 
 
 def bash_response(stdout, stderr=""):
@@ -42,10 +42,10 @@ def bash_response(stdout, stderr=""):
 
 
 class RedactSecretsTest(unittest.TestCase):
-    def replacement(self, response):
+    def replacement(self, response, tool="Bash"):
         """The updatedToolOutput the hook returns, checked against the strict
         envelope: the harness ignores one it does not recognise."""
-        res = run_hook(HOOK, post(response))
+        res = run_hook(HOOK, post(response, tool))
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.output
         self.assertIsNotNone(out, "expected a replacement, hook printed nothing")
@@ -55,8 +55,8 @@ class RedactSecretsTest(unittest.TestCase):
         self.assertEqual(spec["hookEventName"], "PostToolUse")
         return spec["updatedToolOutput"]
 
-    def assertRedacted(self, response, secret, keeps=()):
-        new = self.replacement(response)
+    def assertRedacted(self, response, secret, keeps=(), tool="Bash"):
+        new = self.replacement(response, tool)
         text = json.dumps(new)
         self.assertNotIn(secret, text)
         self.assertIn(REDACTED, text)
@@ -107,6 +107,73 @@ class RedactSecretsTest(unittest.TestCase):
                 new = self.assertRedacted(bash_response(line), value, keeps=(name,))
                 self.assertEqual(new["stdout"], prefix + REDACTED + suffix)
 
+    def test_quoted_env_values_are_redacted(self):
+        # The .env shape: a bare `=`, a quoted value, and the line ending after it.
+        value = "fake" + "-value-12345"
+        for before, after in (
+            ('API_TOKEN="', '"'),
+            ("export DB_PASSWORD='", "'"),
+            ('STRIPE_SECRET="', '"  # live key'),
+            ('PGPASSWORD="', '"'),
+            ('app/.env.example:3:API_KEY="', '"'),  # grep -n
+            ('     3\tAPI_KEY="', '"'),            # cat -n, as Read prints
+            ('docker run -e API_KEY="', '"'),
+            ('API_KEY="', '"\r'),                  # CRLF line ending
+            ('+API_TOKEN="', '"'),                   # a diff
+            ('-API_TOKEN="', '"'),
+            ('config.sh-12-API_TOKEN="', '"'),       # grep context
+            ('export API_' + 'TOKEN="', '";'),
+        ):
+            with self.subTest(before=before):
+                new = self.assertRedacted(bash_response(before + value + after), value)
+                self.assertEqual(new["stdout"], before + REDACTED + after)
+        # Literals that start with $ but are not a shell expansion.
+        for literal in ("$" + value + "!", "$k9" + value, "${k9Q2xZfake", "$7k9Q2xZfake"):
+            with self.subTest(literal=literal):
+                secret = value if value in literal else literal.lstrip("${")
+                new = self.assertRedacted(bash_response("DB_" + f'PASSWORD="{literal}"'), secret)
+                self.assertEqual(new["stdout"], "DB_" + 'PASSWORD="' + REDACTED + '"')
+
+    def test_quoted_values_in_code_pass_through(self):
+        for text in (
+            'SORT_KEY = "name"',
+            'items.sort(sort_key="name")',
+            '    cache_key="user-profile-cache",',
+            'API_KEY="abc" if debug else None',
+            'GITHUB_TOKEN="$(gh auth token)"',
+            'API_KEY="${API_KEY}"',
+            'API_KEY="<your-key-here>"',
+            'API_KEY=""',
+            'local sort_key="$1"',
+            'SSH_KEY="$HOME/.ssh/id_ed25519"',
+            'DB_PASSWORD="${DB_PASSWORD:-changeme}"',
+            'API_KEY="$API_KEY"',
+            'SSH_KEY="$1/id_rsa"',
+        ):
+            with self.subTest(text=text):
+                res = run_hook(HOOK, post(bash_response(text)))
+                self.assertTrue(res.allowed, res.stdout)
+
+    def test_read_and_grep_redact_only_secret_shapes(self):
+        # Code keeps its NAME=value lines, so Claude sees and can edit it as it is.
+        code = ("id = Column(Integer, primary_" + "key=True)\n"
+                "client = OpenAI(api_" + "key=api_key)\n"
+                'export API_' + 'TOKEN="' + "fake" + '-value-12345"\n')
+        read = {"type": "text", "file": {
+            "filePath": "/repo/app/models.py", "content": code + f"aws = '{AWS_KEY}'\n",
+            "numLines": 4, "startLine": 1, "totalLines": 4}}
+        new = self.assertRedacted(read, AWS_KEY, tool="Read")
+        self.assertEqual(new["file"]["content"], code + f"aws = '{REDACTED}'\n")
+        self.assertEqual(new["file"]["numLines"], 4)
+        grep = {"mode": "content", "numFiles": 1, "filenames": [],
+                "content": f"app/ci.sh:1:TOKEN={GITHUB_PAT}", "numLines": 1}
+        new = self.assertRedacted(grep, GITHUB_PAT, tool="Grep")
+        self.assertEqual(set(new), set(grep))
+        for tool in ("Read", "Grep"):
+            with self.subTest(tool=tool):
+                res = run_hook(HOOK, post({"type": "text", "file": {"content": code}}, tool))
+                self.assertTrue(res.allowed, res.stdout)
+
     def test_url_passwords_keep_the_rest_of_the_url(self):
         for url, password in (
             ("postgres://app:" + "pgfake" + "@db.internal:5432/app", "pgfake"),
@@ -129,7 +196,10 @@ class RedactSecretsTest(unittest.TestCase):
         # Each pattern must stay linear: a hook that times out lets the output through.
         for label, text in (("dotted", "a." * 200000), ("kebab", "ab-" * 150000),
                             ("schemes", "a://b:" * 80000), ("names", "A_KEY " * 80000),
-                            ("equals", "=" * 400000)):
+                            ("equals", "=" * 400000),
+                            ("quoted", 'A_KEY="x ' * 60000),
+                            ("lines", 'A_KEY="x"y\n' * 60000),
+                            ("comments", (" A_" + 'KEY="x" #') * 64000)):
             with self.subTest(label):
                 start = time.monotonic()
                 res = run_hook(HOOK, post(bash_response(text + " AWS " + AWS_KEY)))
@@ -266,6 +336,68 @@ class RedactSecretsTest(unittest.TestCase):
         new = self.replacement(bash_response(lines + f"tail {AWS_KEY}"))
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(new["stdout"], lines + f"tail {REDACTED}")
+
+    def write(self, path, content):
+        return run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": "Write",
+                               "tool_input": {"file_path": path, "content": content}})
+
+    def test_edits_that_copy_redacted_text_in_are_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "client.py")
+            with open(path, "w") as f:
+                f.write(f"us = OpenAI(api_key='{OPENAI}')\n")
+            notebook = os.path.join(tmp, "nb.ipynb")
+            with open(notebook, "w") as f:
+                cell = "openai.api_" + "key = " + repr(OPENAI)
+                json.dump({"cells": [{"source": [cell]}]}, f)
+            for tool, tool_input in (
+                ("Edit", {"file_path": path, "old_string": "us = ",
+                          "new_string": f"eu = OpenAI(api_key='{REDACTED}')\nus = "}),
+                ("NotebookEdit", {"notebook_path": notebook, "cell_id": "c1",
+                                  "new_source": f"openai.api_key = '{REDACTED}'"}),
+                ("MultiEdit", {"file_path": path, "edits": [
+                    {"old_string": "us", "new_string": "us_east"},
+                    {"old_string": "us = ", "new_string": f"k = '{REDACTED}'\nus = "}]}),
+            ):
+                with self.subTest(tool=tool):
+                    res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                          "tool_input": tool_input})
+                    self.assertTrue(res.denied, res.stdout + res.stderr)
+                    self.assertIn("redacted", res.reason)
+            res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                                  "tool_input": {"file_path": path, "old_string": "us",
+                                                 "new_string": "us_east"}})
+            self.assertTrue(res.allowed, res.stdout + res.stderr)
+
+    def test_writing_redacted_text_over_real_values_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.sh")
+            with open(path, "w") as f:
+                f.write('export API_TOKEN="' + "fake" + '-value-12345"\n')
+            res = self.write(path, f'export API_TOKEN="{REDACTED}"\nexport DEBUG=1\n')
+            self.assertTrue(res.denied, res.stdout + res.stderr)
+            self.assertIn("redacted", res.reason)
+
+    def test_other_writes_are_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "plain.txt")
+            with open(plain, "w") as f:
+                f.write("old\n")
+            documented = os.path.join(tmp, "test_redact.py")
+            with open(documented, "w") as f:
+                f.write(f'REDACTED = "{REDACTED}"\n')
+            for path, content in (
+                (plain, "new\n"),                                   # no placeholder
+                (os.path.join(tmp, "new.py"), f"x = '{REDACTED}'"),  # a new file
+                (documented, f'REDACTED = "{REDACTED}"\n# more\n'),  # already has it
+            ):
+                with self.subTest(path=os.path.basename(path)):
+                    res = self.write(path, content)
+                    self.assertTrue(res.allowed, res.stdout + res.stderr)
+        for payload in ({"hook_event_name": "PreToolUse", "tool_input": None},
+                        {"hook_event_name": "PreToolUse", "tool_input": {"content": 1}}):
+            with self.subTest(payload=payload):
+                self.assertTrue(run_hook(HOOK, payload).allowed)
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_name": "Bash"}):

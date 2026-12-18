@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Post-Bash hook: replace secret-shaped values in tool output before Claude sees it.
+"""Post-tool hook for Bash, Read and Grep: replace secret-shaped values in tool
+output before Claude sees it.
+
+Bash output gets every rule. Read and Grep output, which is how Claude sees code,
+gets only the shapes that are secrets wherever they appear: private key blocks,
+URL passwords and known token formats. The NAME=value rules would hide ordinary
+code, such as a keyword argument named primary_key or api_key, and an Edit of such
+a line would then fail. Files that hold secrets by name, such as .env, are
+kept from Read and Grep by deny rules in settings.json and by block-secret-dumps.py.
+Claude Code leaves files its deny rules name out of a Grep across a folder; such
+a Grep can still print lines of a variant they don't name, such as `.env.bak`.
+Telling which file a Grep line came from means parsing paths out of text that
+may hold dashes, digits and colons, so this is left as a known gap: add a name
+that matters to the deny rules.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
@@ -8,6 +21,11 @@ matched, returns the redacted response as `hookSpecificOutput.updatedToolOutput`
 response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage, and
 the rest): the docs warn that a replacement in another shape can let the original
 through.
+
+As a PreToolUse hook on Write, Edit, MultiEdit and NotebookEdit it guards the other
+direction: Claude has seen a file with [REDACTED] in place of its secrets, and
+writing that text back into the file would replace the real values. Such a write
+is denied (see guard_write).
 
 Output too large to show inline is saved to a tool-results file before this hook
 runs, and Claude is given its path. That file is redacted in place too (see
@@ -35,7 +53,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, read_payload  # noqa: E402
+from _hookio import allow, deny, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 # Largest saved output this hook rewrites. Claude Code's tools reference says a saved
@@ -56,6 +74,28 @@ ENV_ASSIGN = re.compile(
 URL_PASSWORD = re.compile(
     r"\b([a-z][a-z0-9+.-]{0,31}://[^\s:/@\"']+:)([^\s/\"']+)(@)", re.I
 )
+
+# The quoted form of a .env line: `NAME="value"`, `export NAME='value'`. Unlike the
+# unquoted form it needs a bare `=`, a start after a line break, whitespace, `:` or
+# `-` (the `file:line:` and `file-line-` grep prints) or `+` (a diff), and nothing
+# after the closing quote but a comment or `;`. Only the start of a comment is
+# looked at, not the rest of the line, which a line of many matches would rescan
+# from each. A double-quoted value that starts with a shell expansion is a reference
+# (`"$1"`, `"$HOME/.ssh/id_ed25519"`, `"${PASSWORD:-changeme}"`), not a secret; one
+# such as `"$fakeQ9x!"` is a literal.
+# So code such as `SORT_KEY = "name"`, `f(sort_key="name")` or `sort_key="name",`
+# is left alone.
+QUOTED_ASSIGN = re.compile(
+    r"(?:^|(?<=[\s:+-]))([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)"
+    r"|PGPASSWORD)=(?:\"([^\"\n]+)\"|'([^'\n]+)')(?=[ \t\r]*(?:[#;]|$))",
+    re.I | re.M,
+)
+
+# The start of a double-quoted value that the shell expands: `${NAME}` or
+# `${NAME:-default}`, `$(`, `$1`, or, as in REFERENCE, an upper-case variable that
+# ends the value or is followed by `/` or `:`.
+SHELL_EXPANSION = re.compile(
+    r"\$(?:\{\w+(?:\}|:?[-=+?])|\(|(?:\d|[A-Z_][A-Z0-9_]*)(?=[/:]|$))")
 
 # A whole value that refers to a secret instead of holding one: a shell substitution
 # or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
@@ -97,8 +137,9 @@ def redact_pem(text: str) -> tuple[str, int]:
     return "".join(out), n
 
 
-def redact_text(text: str) -> tuple[str, bool]:
-    """Return (text, changed). Replace matches with REDACTED."""
+def redact_text(text: str, names: bool = True) -> tuple[str, bool]:
+    """Return (text, changed). Replace matches with REDACTED. With names False, only
+    the shapes that are secrets wherever they appear: no NAME=value rules."""
     if not isinstance(text, str) or not text:
         return text, False
     count = 0
@@ -111,6 +152,16 @@ def redact_text(text: str) -> tuple[str, bool]:
         count += 1
         return f"{name}{eq}{REDACTED}"
 
+    def quoted(m: re.Match) -> str:
+        nonlocal count
+        name, double, single = m.groups()
+        if ((double and SHELL_EXPANSION.match(double))
+                or REFERENCE.fullmatch(double or single)):
+            return m.group(0)
+        count += 1
+        q = '"' if double else "'"
+        return f"{name}={q}{REDACTED}{q}"
+
     def url(m: re.Match) -> str:
         nonlocal count
         if REFERENCE.fullmatch(m.group(2)):
@@ -121,7 +172,9 @@ def redact_text(text: str) -> tuple[str, bool]:
     # Key blocks first: a key stored as the value of a NAME= assignment would
     # otherwise lose only its first word to the assignment rule.
     text, count = redact_pem(text)
-    text = ENV_ASSIGN.sub(assignment, text)
+    if names:
+        text = QUOTED_ASSIGN.sub(quoted, text)
+        text = ENV_ASSIGN.sub(assignment, text)
     text = URL_PASSWORD.sub(url, text)
     for pat in SHAPE_PATTERNS:
         text, n = pat.subn(REDACTED, text)
@@ -129,28 +182,28 @@ def redact_text(text: str) -> tuple[str, bool]:
     return text, count > 0
 
 
-def walk_redact(node):
+def walk_redact(node, names: bool = True):
     """Recursively redact strings in dict/list payloads; return (node, changed)."""
     if isinstance(node, dict):
         changed = False
         for k, v in list(node.items()):
-            new_v, c = walk_redact(v)
+            new_v, c = walk_redact(v, names)
             node[k] = new_v
             changed = changed or c
         return node, changed
     if isinstance(node, list):
         changed = False
         for i, v in enumerate(node):
-            new_v, c = walk_redact(v)
+            new_v, c = walk_redact(v, names)
             node[i] = new_v
             changed = changed or c
         return node, changed
     if isinstance(node, str):
-        return redact_text(node)
+        return redact_text(node, names)
     return node, False
 
 
-def redact_saved_output(resp) -> None:
+def redact_saved_output(resp, names: bool = True) -> None:
     """Redact the tool-results file a large output was saved to, in place.
 
     Relies on how Claude Code saves large output, which its docs don't describe: the
@@ -171,7 +224,7 @@ def redact_saved_output(resp) -> None:
             return
         # newline="" and surrogateescape keep every byte that isn't redacted.
         with open(real, encoding="utf-8", errors="surrogateescape", newline="") as f:
-            text, changed = redact_text(f.read())
+            text, changed = redact_text(f.read(), names)
         if not changed:
             return
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".redacting-")
@@ -188,15 +241,53 @@ def redact_saved_output(resp) -> None:
         return
 
 
+def guard_write(env: dict) -> None:
+    """Deny a write (Write, Edit, MultiEdit, NotebookEdit) that puts REDACTED into a
+    file without it.
+
+    Such text was most likely copied from redacted output, and would replace the
+    file's real secrets with the placeholder, or copy the placeholder in as a value.
+    Code that means the placeholder literally, such as a log scrubber, is denied too.
+    """
+    tool_input = env.get("tool_input")
+    if not isinstance(tool_input, dict):
+        allow()
+    edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else []
+    texts = [tool_input.get(k) for k in ("content", "new_string", "new_source")]
+    texts += [e.get("new_string") for e in edits if isinstance(e, dict)]
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if (not any(isinstance(t, str) and REDACTED in t for t in texts)
+            or not isinstance(path, str)):
+        allow()
+    try:
+        if os.path.getsize(path) > MAX_SAVED_BYTES:
+            allow()
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            if REDACTED in f.read():
+                allow()
+    except OSError:
+        allow()  # a new file, or one this hook cannot read
+    deny(
+        f"The new text puts {REDACTED} into {path}, which does not have it. If it was "
+        "copied from output with its secrets redacted, writing it would replace the "
+        "real values: leave those lines out of the change. If the placeholder is meant "
+        "literally, ask the user to add it.",
+        "blocked by redaction guard: ",
+    )
+
+
 def main() -> None:
     env = read_payload()  # fail open on a malformed envelope
+    if env.get("hook_event_name") == "PreToolUse":
+        guard_write(env)
 
     resp = env.get("tool_response")
     if resp is None:
         allow()
 
-    redact_saved_output(resp)
-    resp, changed = walk_redact(resp)
+    names = env.get("tool_name") not in ("Read", "Grep")
+    redact_saved_output(resp, names)
+    resp, changed = walk_redact(resp, names)
     if not changed:
         allow()
 

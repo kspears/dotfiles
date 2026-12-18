@@ -231,6 +231,19 @@ def _plain_argvs(cmd: str, fallback: bool):
         argv = []
 
 
+# The last part of a .env or .dev.vars name that marks a template, such as
+# `.env.example`, or a 1Password `op inject` template, `.env.tpl`.
+ENV_TEMPLATES = {"example", "sample", "template", "dist", "tpl", "defaults"}
+
+
+def is_env_file(path: str) -> bool:
+    """A .env or .dev.vars file other than a template, such as `.env.bak`."""
+    name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+    if not (name in (".env", ".dev.vars") or name.startswith((".env.", ".dev.vars."))):
+        return False
+    return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
+
+
 def read_payload(on_error: str = ALLOW) -> dict:
     """Parse the hook envelope from stdin; always returns a dict (or exits).
 
