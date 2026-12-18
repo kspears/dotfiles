@@ -286,10 +286,12 @@ READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", 
 SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 PATTERN_FLAGS = {"-e", "-f", "--regexp", "--file"}
 # Options under which a searcher or diff prints no line of the file: a count, file
-# names, or only an exit status.
-QUIET_SHORT = set("cqlL")
+# names, or only an exit status. Each tool's own, since a letter can mean something
+# else elsewhere (`diff -c` prints a context diff, `rg -L` follows links).
+QUIET_SHORT = {"grep": "cqlL", "egrep": "cqlL", "fgrep": "cqlL", "rg": "cql", "ag": "clL",
+               "diff": "q"}
 QUIET_LONG = {"--count", "--quiet", "--silent", "--files-with-matches",
-              "--files-without-match", "--brief"}
+              "--files-without-match", "--files-without-matches", "--brief"}
 # A word that may name a secret file: the argv rules are skipped without one.
 SECRET_HINT = re.compile(r"\.env|\.pem|\.key|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|credentials")
 # `< file`, with the file a plain path, quoted or not, and then the end of the word,
@@ -301,7 +303,7 @@ def is_secret_file(word: str) -> bool:
     word = word.strip("'\"")
     name = word.rsplit("/", 1)[-1]
     if name == ".env" or name.startswith(".env."):
-        return name.rsplit(".", 1)[-1] not in ENV_TEMPLATES
+        return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
     return (name.endswith((".pem", ".key")) or name in SECRET_NAMES
             or word.endswith(".aws/credentials"))
 
@@ -327,8 +329,9 @@ def operands(reader: str, args) -> list:
     """The file operands of a reader that prints file content: none under a quiet
     option, and a searcher's pattern left out (`git ls-files | grep -x .env`)."""
     options = [a for a in args if a.startswith("-")]
-    if reader in SEARCHERS | {"diff"} and any(
-            a in QUIET_LONG or (not a.startswith("--") and QUIET_SHORT & set(a[1:]))
+    quiet = set(QUIET_SHORT.get(reader, ""))
+    if quiet and any(
+            a in QUIET_LONG or (not a.startswith("--") and quiet & set(a[1:]))
             for a in options):
         return []
     words = [a for a in args if not a.startswith("-")]

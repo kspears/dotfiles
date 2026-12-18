@@ -149,6 +149,10 @@ DENIED = [
     ("grep -o '^API_[A-Z_]*=.*' .env", "holds secrets"),
     ("grep -n PROXMOX ~/code/app/.env", "holds secrets"),
     ('cat < "./.env"', "holds secrets"),
+    # Letters that are quiet in one tool and print the file in another.
+    ("diff -c .env .env.example", "holds secrets"),
+    ("diff -l .env .env.example", "holds secrets"),
+    ("rg -L TOKEN .env", "holds secrets"),
 ]
 
 ALLOWED = [
@@ -274,6 +278,8 @@ ALLOWED = [
     "grep -q '^API_KEY=' .env && echo set",
     "rg -l TOKEN .env",
     "diff -q .env .env.example",
+    "diff --brief .env .env.example",
+    "cat .env.EXAMPLE",
     "python3 - <<'EOF'\nfiles = [x < \".env.local\", y]\nEOF",
 ]
 
