@@ -273,23 +273,24 @@ def reads_proc_environ(text: str) -> bool:
 
 
 # --- secret files (argv-based, plus input redirects) -------------------------------
-# The Bash side of the Read deny rules in modify_private_settings.json.tmpl, with the
-# same names: a command that prints a file, given the file by name. Claude Code
-# applies those rules to some Bash readers itself; this covers the rest. Templates
-# such as `.env.example` stay readable, and so does a command that reads without printing
+# The Bash side of the Read deny rules in modify_private_settings.json.tmpl: a
+# command that prints a file, given the file by name. Claude Code applies those rules
+# to some Bash readers itself. This covers the rest, and every .env and .dev.vars
+# variant, such as `.env.bak`, not only the ones the deny rules name. Templates such
+# as `.env.example` stay readable, and so does a command that reads without printing
 # the values, such as `cut -d= -f1 .env`, `sed -i ... .env` or `grep -c NAME .env`.
-SECRET_NAMES = {".env", ".env.local", ".env.development", ".env.dev", ".env.test",
-                ".env.staging", ".env.production", ".env.prod", ".dev.vars",
-                "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
+ENV_TEMPLATES = {"example", "sample", "template", "dist"}
+SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
 READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
            "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
            "sort", "paste", "jq", "sed"}
 # Readers whose first operand is a pattern, script or filter, unless an option gives
 # it (`-e`, `-f`, also attached as in `-eTOKEN`).
 SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
-PATTERN_LONG = ("--regexp", "--file", "--expression", "--from-file")
-# Words that can come before a command: `then cat .env`, `{ cat .env; }`.
-RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"}
+PATTERN_LONG = {"--regexp", "--file", "--expression", "--from-file"}
+# Words that can come before a command: `then cat .env`, `{ cat .env; }`. (`time` is
+# a wrapper, which the reader scan already looks past, options and all.)
+RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 # Options under which a searcher or diff prints no line of the file: a count, file
 # names, or only an exit status. Each tool's own, since a letter can mean something
 # else elsewhere (`diff -c` prints a context diff, `rg -L` follows links).
@@ -308,8 +309,9 @@ INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([\"']?)([\w./~@+$-]+)\1(?=[\s;&|)]|$
 def is_secret_file(word: str) -> bool:
     word = word.strip("'\"")
     name = word.rsplit("/", 1)[-1]
+    if name in (".env", ".dev.vars") or name.startswith((".env.", ".dev.vars.")):
+        return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
     return (name in SECRET_NAMES or name.endswith((".pem", ".key"))
-            or (name.startswith(".env.") and name.endswith(".local"))
             or word.endswith(".aws/credentials"))
 
 
@@ -350,7 +352,7 @@ def operands(reader: str, args) -> list:
         return []
     words = [a for a in args if not a.startswith("-")]
     if reader in SEARCHERS and not (
-            any(a.startswith(PATTERN_LONG) for a in options)
+            any(a.split("=", 1)[0] in PATTERN_LONG for a in options)
             or any("e" in s or "f" in s for s in short)):
         words = words[1:]
     return words

@@ -32,7 +32,8 @@ def agent_status(state):
 hooks = {
     "PreToolUse": [
         {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), command("git-safety.py")]},
-        {"matcher": "Write|Edit|NotebookEdit", "hooks": [command("redact-secrets.py")]},
+        {"matcher": "Write|Edit|MultiEdit|NotebookEdit",
+         "hooks": [command("redact-secrets.py")]},
     ],
     "PostToolUse": [
         {"matcher": "Bash|Read|Grep", "hooks": [command("redact-secrets.py")]},

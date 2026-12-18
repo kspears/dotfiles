@@ -125,6 +125,9 @@ class RedactSecretsTest(unittest.TestCase):
             with self.subTest(before=before):
                 new = self.assertRedacted(bash_response(before + value + after), value)
                 self.assertEqual(new["stdout"], before + REDACTED + after)
+        # A literal that starts with $ but is not a shell expansion.
+        new = self.assertRedacted(bash_response("DB_" + 'PASSWORD="$' + value + '!"'), value)
+        self.assertEqual(new["stdout"], "DB_" + 'PASSWORD="' + REDACTED + '"')
 
     def test_quoted_values_in_code_pass_through(self):
         for text in (
@@ -139,6 +142,7 @@ class RedactSecretsTest(unittest.TestCase):
             'local sort_key="$1"',
             'SSH_KEY="$HOME/.ssh/id_ed25519"',
             'DB_PASSWORD="${DB_PASSWORD:-changeme}"',
+            'API_KEY="$API_KEY"',
         ):
             with self.subTest(text=text):
                 res = run_hook(HOOK, post(bash_response(text)))
@@ -163,6 +167,19 @@ class RedactSecretsTest(unittest.TestCase):
             with self.subTest(tool=tool):
                 res = run_hook(HOOK, post({"type": "text", "file": {"content": code}}, tool))
                 self.assertTrue(res.allowed, res.stdout)
+
+    def test_a_read_of_an_unlisted_env_file_gets_every_rule(self):
+        value = "fake" + "-value-12345"
+        line = "DB_" + "PASSWORD=" + value + "\n"
+        for path, redacted in (("/app/.env.bak", True), ("/app/.dev.vars.staging", True),
+                               ("/app/.env.example", False), ("/app/settings.py", False)):
+            with self.subTest(path=path):
+                payload = post({"type": "text", "file": {"filePath": path, "content": line}},
+                               "Read")
+                payload["tool_input"] = {"file_path": path}
+                res = run_hook(HOOK, payload)
+                self.assertEqual(not res.allowed, redacted, res.stdout)
+                self.assertEqual(value in res.stdout, False)
 
     def test_url_passwords_keep_the_rest_of_the_url(self):
         for url, password in (
@@ -345,6 +362,9 @@ class RedactSecretsTest(unittest.TestCase):
                           "new_string": f"eu = OpenAI(api_key='{REDACTED}')\nus = "}),
                 ("NotebookEdit", {"notebook_path": notebook, "cell_id": "c1",
                                   "new_source": f"openai.api_key = '{REDACTED}'"}),
+                ("MultiEdit", {"file_path": path, "edits": [
+                    {"old_string": "us", "new_string": "us_east"},
+                    {"old_string": "us = ", "new_string": f"k = '{REDACTED}'\nus = "}]}),
             ):
                 with self.subTest(tool=tool):
                     res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,

@@ -73,6 +73,9 @@ def main() -> None:
     deny = merged["permissions"].get("deny", [])
     if "Read(//**/.env)" not in deny or "Read(//**/.env.local)" not in deny:
         sys.exit(f"permissions.deny should keep Claude from reading .env files: {deny!r}")
+    # A deny rule also blocks Edit and `cat`, so a wildcard would lock out templates.
+    if "Read(//**/.env.*)" in deny:
+        sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
 
     for cmd in commands(merged):
         exe = cmd.split()[0]
