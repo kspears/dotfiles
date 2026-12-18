@@ -121,13 +121,20 @@ allow = [
 ]
 
 # Always ask, whatever the allow list says: an apply changes live infrastructure,
-# and op-agent hands the iac Cloudflare token over without a 1Password prompt, so
-# this is the only gate left on it.
+# and a direct `op-agent run` hands a vault secret to whatever command follows
+# with no 1Password prompt. Spellings with flags before the target are listed
+# because the broad `Bash(make *)` allow would otherwise approve them.
 ask = [
     "Bash(make apply)",
     "Bash(make apply *)",
+    "Bash(make * apply)",
+    "Bash(make * apply *)",
     "Bash(tofu apply)",
     "Bash(tofu apply *)",
+    "Bash(tofu * apply)",
+    "Bash(tofu * apply *)",
+    "Bash(op-agent run *)",
+    "Bash(*/op-agent run *)",
 ]
 
 managed = {

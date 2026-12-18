@@ -11,6 +11,10 @@
 # `-w` prompt: it silently truncates at 128 characters, and service account
 # tokens are far longer.
 #
+# `run` accepts only `op-agent run [--option[=value]...] -- command [args...]`:
+# op runs the first non-option argument whether or not `--` precedes it, so
+# anything else could start a command before the token is stripped.
+#
 # What this does and doesn't protect: for `op run`, the token is removed from
 # the child's environment, so a wrapped program (often third-party code) can't
 # leak it by accident through an env dump or crash log. It is not a boundary
@@ -19,9 +23,16 @@
 set -eu
 
 OP=/opt/homebrew/bin/op
+SECURITY=/usr/bin/security
 
 # Connect credentials take precedence over a service account token in op.
 unset OP_CONNECT_HOST OP_CONNECT_TOKEN
+
+usage() {
+	echo "op-agent: $1" >&2
+	echo "usage: op-agent {read|inject|whoami|vault|item|document} ... | op-agent run [--option[=value]...] -- command [args...]" >&2
+	exit 2
+}
 
 store_hint() {
 	cat >&2 <<'EOF'
@@ -29,15 +40,50 @@ store_hint() {
 EOF
 }
 
-# On success stdout is the token; on failure the captured text is the error.
+# Validate (and for `run`, rebuild) the arguments before the token is read.
+case "${1:-}" in
+--version | --help) exec "$OP" "$1" ;;
+read | inject | whoami | vault | item | document) ;;
+run)
+	shift
+	n=$#
+	seen=0
+	cmd=0
+	for arg in "$@"; do
+		if [ "$seen" -eq 0 ]; then
+			case "$arg" in
+			--help | -h) exec "$OP" run --help ;;
+			--) seen=1 && set -- "$@" -- /usr/bin/env -u OP_SERVICE_ACCOUNT_TOKEN ;;
+			-*) set -- "$@" "$arg" ;;
+			*) usage "'$arg' before '--': write options as --option=value and put the command after '--'" ;;
+			esac
+		else
+			if [ "$cmd" -eq 0 ]; then
+				case "$arg" in -*) usage "the command after '--' can't start with '-'" ;; esac
+			fi
+			cmd=$((cmd + 1))
+			set -- "$@" "$arg"
+		fi
+	done
+	shift "$n"
+	if [ "$seen" -eq 0 ] || [ "$cmd" -eq 0 ]; then
+		usage "'op run' needs '-- <command>' after its options"
+	fi
+	set -- run "$@"
+	;;
+*) usage "unsupported first argument '${1:-}'; put global flags after the subcommand" ;;
+esac
+
+account=${USER:-$(/usr/bin/id -un)}
 rc=0
-token=$(security find-generic-password -a "${USER:-$(id -un)}" -s op-service-account -w 2>&1) || rc=$?
+token=$("$SECURITY" find-generic-password -a "$account" -s op-service-account -w 2>/dev/null) || rc=$?
 if [ "$rc" -eq 44 ]; then
 	echo "op-agent: no Keychain item 'op-service-account'. Store the token with:" >&2
 	store_hint
 	exit 1
 elif [ "$rc" -ne 0 ]; then
-	echo "op-agent: reading Keychain item 'op-service-account' failed (security exit $rc): $token" >&2
+	err=$("$SECURITY" find-generic-password -a "$account" -s op-service-account -w 2>&1 >/dev/null || true)
+	echo "op-agent: reading Keychain item 'op-service-account' failed (security exit $rc): $err" >&2
 	echo "op-agent: the usual causes are a locked keychain or an SSH session with no GUI access." >&2
 	exit 1
 fi
@@ -49,40 +95,4 @@ if [ -z "$token" ]; then
 fi
 export OP_SERVICE_ACCOUNT_TOKEN="$token"
 unset token
-
-# The subcommand must come first, so `run` can't hide behind a global flag and
-# skip the token strip below. op accepts global flags after the subcommand too.
-case "${1:-}" in
-read | inject | whoami | vault | item | document | --version | --help)
-	exec "$OP" "$@"
-	;;
-run) ;;
-*)
-	echo "op-agent: unsupported first argument '${1:-}'. Use one of: run read inject whoami vault item document; put global flags after the subcommand." >&2
-	exit 2
-	;;
-esac
-
-case "${2:-}" in
---help | -h) exec "$OP" run --help ;;
-esac
-
-# Rebuild `op run [opts] -- cmd...` as `op run [opts] -- /usr/bin/env -u OP_SERVICE_ACCOUNT_TOKEN cmd...`.
-n=$#
-seen=0
-after=0
-for arg in "$@"; do
-	if [ "$seen" -eq 0 ] && [ "$arg" = -- ]; then
-		seen=1
-		set -- "$@" -- /usr/bin/env -u OP_SERVICE_ACCOUNT_TOKEN
-	else
-		[ "$seen" -eq 1 ] && after=$((after + 1))
-		set -- "$@" "$arg"
-	fi
-done
-shift "$n"
-if [ "$seen" -eq 0 ] || [ "$after" -eq 0 ]; then
-	echo "op-agent: 'op run' needs '-- <command>' after its options" >&2
-	exit 2
-fi
 exec "$OP" "$@"
