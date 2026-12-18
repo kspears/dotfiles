@@ -139,8 +139,27 @@ secret_files = [
 ]
 deny = ["Read(//**/" + name + ")" for name in secret_files]
 
+# Always ask, whatever the allow list says: an apply changes live infrastructure,
+# and a direct `op-agent run` or `op-agent inject` hands a vault secret to
+# whatever follows with no 1Password prompt. Spellings with flags before the target are listed
+# because the broad `Bash(make *)` allow would otherwise approve them.
+ask = [
+    "Bash(make apply)",
+    "Bash(make apply *)",
+    "Bash(make * apply)",
+    "Bash(make * apply *)",
+    "Bash(tofu apply)",
+    "Bash(tofu apply *)",
+    "Bash(tofu * apply)",
+    "Bash(tofu * apply *)",
+    "Bash(op-agent run *)",
+    "Bash(*/op-agent run *)",
+    "Bash(op-agent inject*)",
+    "Bash(*/op-agent inject*)",
+]
+
 managed = {
-    "permissions": {"allow": allow, "deny": deny},
+    "permissions": {"allow": allow, "ask": ask, "deny": deny},
     "hooks": hooks,
     "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"},
     "effortLevel": "high",
