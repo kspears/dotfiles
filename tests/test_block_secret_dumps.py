@@ -339,7 +339,8 @@ class BlockSecretDumpsTest(unittest.TestCase):
                                 ("Read", "file_path", "/app/.env"),
                                 ("Read", "file_path", "/home/u/.ssh/id_ed25519"),
                                 ("Grep", "path", "/app/.env.ci"),
-                                ("Grep", "path", "config/.dev.vars")):
+                                ("Grep", "path", "config/.dev.vars"),
+                                ("Grep", "glob", ".env.bak")):
             with self.subTest(tool=tool, path=path):
                 res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,
                                       "tool_input": {key: path, "pattern": "X"}})
@@ -349,6 +350,7 @@ class BlockSecretDumpsTest(unittest.TestCase):
                                 ("Read", "file_path", "/app/.env.tpl"),
                                 ("Read", "file_path", "/app/settings.py"),
                                 ("Grep", "path", "/app/src"),
+                                ("Grep", "glob", "*.py"),
                                 ("Grep", "path", None)):
             with self.subTest(tool=tool, path=path):
                 res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,

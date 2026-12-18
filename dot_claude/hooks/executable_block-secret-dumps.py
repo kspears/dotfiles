@@ -450,10 +450,13 @@ def main() -> None:
     payload = read_payload()
     if payload.get("tool_name") in ("Read", "Grep"):
         tool_input = payload.get("tool_input")
-        path = tool_input.get("file_path") or tool_input.get("path") if isinstance(
-            tool_input, dict) else None
-        if isinstance(path, str) and is_secret_file(path):
-            deny(READ_REASON, PREFIX)
+        if not isinstance(tool_input, dict):
+            allow()
+        # Grep's glob counts when it is a plain name, such as `.env.bak`.
+        for key in ("file_path", "path", "glob"):
+            path = tool_input.get(key)
+            if isinstance(path, str) and is_secret_file(path):
+                deny(READ_REASON, PREFIX)
         allow()
     cmd = bash_command(payload)
     if not cmd:

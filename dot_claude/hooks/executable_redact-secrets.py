@@ -9,7 +9,8 @@ code, such as a keyword argument named primary_key or api_key, and an Edit of su
 a line would then fail. Files that hold secrets by name, such as .env, are
 kept from Read and Grep by deny rules in settings.json and by block-secret-dumps.py.
 A Grep across a folder can still print lines of a .env variant those don't name,
-such as `.env.bak`: those lines get every rule.
+such as `.env.bak`: every value on those lines is replaced, whatever its name, since
+every value in a .env file may be a secret.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
@@ -91,10 +92,14 @@ QUOTED_ASSIGN = re.compile(
 # The start of a double-quoted value that the shell expands: `${NAME}` or
 # `${NAME:-default}`, `$(`, `$1`, or, as in REFERENCE, an upper-case variable that
 # ends the value or is followed by `/` or `:`.
-SHELL_EXPANSION = re.compile(r"\$(?:\{\w+(?:\}|:?[-=+?])|\(|\d|[A-Z_][A-Z0-9_]*(?=[/:]|$))")
-# The file a Grep content line comes from: `path:12:text`, `path:text`, or a context
-# line, `path-12-text`.
+SHELL_EXPANSION = re.compile(
+    r"\$(?:\{\w+(?:\}|:?[-=+?])|\(|(?:\d|[A-Z_][A-Z0-9_]*)(?=[/:]|$))")
+# The file a Grep content line comes from: a context line, `path-12-text`, or a
+# match line, `path:12:text` or `path:text`.
 GREP_CONTEXT = re.compile(r"(\S+?)-\d+-")
+GREP_MATCH = re.compile(r"([^:]*):(?:\d+:)?")
+# A .env line's value: everything after `NAME=` or `export NAME=`.
+ENV_VALUE = re.compile(r"([ \t]*(?:export[ \t]+)?[A-Za-z_][\w.]*[ \t]*=[ \t]*)(\S.*)")
 
 # A whole value that refers to a secret instead of holding one: a shell substitution
 # or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
@@ -202,15 +207,19 @@ def walk_redact(node, names: bool = True):
 
 
 def redact_env_lines(text: str) -> tuple[str, bool]:
-    """Apply every rule to the lines of Grep output that come from a .env file."""
+    """Replace the value on each line of Grep output that comes from a .env file."""
     out, changed = [], False
-    for line in text.splitlines(keepends=True):
-        context = GREP_CONTEXT.match(line)
-        if is_env_file(line.split(":", 1)[0]) or (context and is_env_file(context[1])):
-            line, c = redact_text(line)
-            changed = changed or c
+    for line in text.split("\n"):
+        m = GREP_CONTEXT.match(line)
+        if not (m and is_env_file(m[1])):
+            m = GREP_MATCH.match(line)
+        if m and is_env_file(m[1]):
+            value = ENV_VALUE.match(line, m.end())
+            if value and value[2].rstrip("\r") != REDACTED:
+                line = line[:value.end(1)] + REDACTED
+                changed = True
         out.append(line)
-    return "".join(out), changed
+    return "\n".join(out), changed
 
 
 def redact_saved_output(resp, names: bool = True) -> None:
