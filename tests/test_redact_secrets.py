@@ -1,8 +1,12 @@
 """Behavior tests for dot_claude/hooks/executable_redact-secrets.py.
 
 Secret-shaped values below are assembled at runtime from harmless pieces so this
-file never contains a string a secret scanner would flag.
+file never contains a string a secret scanner, or the hook itself, would flag.
 """
+import json
+import os
+import tempfile
+import time
 import unittest
 
 from hookrun import run_hook
@@ -20,24 +24,44 @@ PEM = (
     "ZmFrZS1rZXktbWF0ZXJpYWw=\n"
     "-----END OPENSSH " + "PRIVATE KEY-----"
 )
+PGP = (
+    "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\n\n"
+    "bGlrZS1hLXBncC1rZXk=\n"
+    "-----END PGP " + "PRIVATE KEY BLOCK-----"
+)
 
 
 def post(response):
     return {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": response}
 
 
+def bash_response(stdout, stderr=""):
+    """The shape of a Bash tool_response, which a replacement must keep."""
+    return {"stdout": stdout, "stderr": stderr, "interrupted": False, "isImage": False}
+
+
 class RedactSecretsTest(unittest.TestCase):
-    def assertRedacted(self, response, secret, keeps=()):
+    def replacement(self, response):
+        """The updatedToolOutput the hook returns, checked against the strict
+        envelope: the harness ignores one it does not recognise."""
         res = run_hook(HOOK, post(response))
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.output
-        self.assertIsNotNone(out, "expected a block decision, hook printed nothing")
-        self.assertEqual(out["decision"], "block")
-        self.assertNotIn(secret, out["reason"])
-        self.assertIn(REDACTED, out["reason"])
-        for text in keeps:
-            self.assertIn(text, out["reason"])
-        return out["reason"]
+        self.assertIsNotNone(out, "expected a replacement, hook printed nothing")
+        self.assertEqual(set(out), {"hookSpecificOutput"})
+        spec = out["hookSpecificOutput"]
+        self.assertEqual(set(spec), {"hookEventName", "updatedToolOutput"})
+        self.assertEqual(spec["hookEventName"], "PostToolUse")
+        return spec["updatedToolOutput"]
+
+    def assertRedacted(self, response, secret, keeps=()):
+        new = self.replacement(response)
+        text = json.dumps(new)
+        self.assertNotIn(secret, text)
+        self.assertIn(REDACTED, text)
+        for kept in keeps:
+            self.assertIn(kept, text)
+        return new
 
     def test_secret_shapes_are_redacted(self):
         cases = [
@@ -47,6 +71,7 @@ class RedactSecretsTest(unittest.TestCase):
             ("github oauth", GITHUB_OAUTH),
             ("aws access key", AWS_KEY),
             ("pem private key", PEM),
+            ("pgp private key block", PGP),
         ]
         for label, secret in cases:
             with self.subTest(label):
@@ -56,28 +81,142 @@ class RedactSecretsTest(unittest.TestCase):
                 )
 
     def test_env_assignments_keep_the_name_and_drop_the_value(self):
-        for line, name, value in (
-            ("GITHUB_TOKEN=abc123xyz", "GITHUB_TOKEN", "abc123xyz"),
-            ("export DB_PASSWORD = hunter2", "DB_PASSWORD", "hunter2"),
-            ("aws_secret=s3cr3t", "aws_secret", "s3cr3t"),
-            ("API_KEY=k3y,other", "API_KEY", "k3y"),
+        # Each line is "<prefix><value><suffix>"; the value is split off so this
+        # file's own text is not a NAME=value match.
+        for prefix, value, suffix in (
+            ("GITHUB_TOKEN=", "abc123xyz", ""),
+            ("export DB_PASSWORD = ", "hunter2", ""),
+            ("aws_secret=", "s3cr3t", ""),
+            ("API_KEY=", "k3y", ",other"),
+            ("aws_secret_access_key = ", "wJalrFAKEFAKE", ""),
+            ("MY_SECRET\t=\t", "tabbed", ""),
+            ("export PGPASSWORD=", "pgfake", ""),
+            ("PGPASSWORD=", "pgfake", " psql -h db"),
+            ("APP_SECRET=", "$ecret-but-literal", ""),
+            # Literals that look a little like references or code.
+            ("DB_PASSWORD=", "$k9fakeval", ""),
+            ("DB_PASSWORD=", "Xk9(Zq9fake", ""),
+            ("DB_PASSWORD=", "ab[Zq9fake", ""),
+            ("API_KEY=", "<x>Zq9fake", ""),
         ):
+            line = prefix + value + suffix
+            name = prefix.split("=")[0].split()[-1]
             with self.subTest(line=line):
-                self.assertRedacted({"stdout": line}, value, keeps=(name,))
+                new = self.assertRedacted(bash_response(line), value, keeps=(name,))
+                self.assertEqual(new["stdout"], prefix + REDACTED + suffix)
+
+    def test_url_passwords_keep_the_rest_of_the_url(self):
+        for url, password in (
+            ("postgres://app:" + "pgfake" + "@db.internal:5432/app", "pgfake"),
+            ("DATABASE_URL=mysql://root:" + "s3cr3t" + "@localhost/db", "s3cr3t"),
+            ("https://x-access-token:" + "tokfake" + "@github.com/o/r.git", "tokfake"),
+            ("postgres://u:" + "ab@cdfake" + "@db/app", "ab@cdfake"),
+        ):
+            with self.subTest(url=url):
+                new = self.assertRedacted(bash_response(url), password)
+                self.assertEqual(new["stdout"], url.replace(password, REDACTED))
+
+    def test_a_key_stored_as_a_value_is_replaced_whole(self):
+        for sep in ("\n", "\\n"):  # real line breaks, and .env's literal \n
+            with self.subTest(sep=sep):
+                line = "JWT_PRIVATE_KEY=" + PEM.replace("\n", sep)
+                new = self.assertRedacted(bash_response(line), "ZmFrZS1rZXktbWF0ZXJpYWw=")
+                self.assertEqual(new["stdout"], "JWT_PRIVATE_KEY=" + REDACTED)
+
+    def test_long_runs_finish_quickly(self):
+        # Each pattern must stay linear: a hook that times out lets the output through.
+        for label, text in (("dotted", "a." * 200000), ("kebab", "ab-" * 150000),
+                            ("schemes", "a://b:" * 80000), ("names", "A_KEY " * 80000),
+                            ("equals", "=" * 400000)):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, post(bash_response(text + " AWS " + AWS_KEY)))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertNotIn(AWS_KEY, res.stdout)
+
+    def test_the_saved_copy_of_a_large_output_is_redacted(self):
+        with tempfile.TemporaryDirectory() as config:
+            folder = os.path.join(config, "projects", "p", "s", "tool-results")
+            os.makedirs(folder)
+            saved = os.path.join(folder, "out.txt")
+            with open(saved, "wb") as f:
+                f.write(b"head\r\n\xff\xfe\n" + b"filler\n" * 5000
+                        + b"tail " + AWS_KEY.encode() + b"\n")
+            os.chmod(saved, 0o600)
+            response = {**bash_response("head\nfiller\n"), "persistedOutputPath": saved,
+                        "persistedOutputSize": "1"}
+            res = run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+            self.assertTrue(res.allowed, res.stdout)  # the preview itself was clean
+            with open(saved, "rb") as f:
+                data = f.read()
+            # Only the secret changes: line endings and undecodable bytes are kept.
+            self.assertEqual(data, b"head\r\n\xff\xfe\n" + b"filler\n" * 5000
+                             + b"tail " + REDACTED.encode() + b"\n")
+            self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
+            self.assertEqual(os.listdir(folder), ["out.txt"])
+
+    def test_only_saved_outputs_are_rewritten(self):
+        with tempfile.TemporaryDirectory() as config, tempfile.TemporaryDirectory() as other:
+            outside = os.path.join(other, "tool-results")
+            os.makedirs(outside)
+            inside_wrong = os.path.join(config, "hooks", "tool-results")
+            os.makedirs(inside_wrong)
+            for folder in (outside, inside_wrong):
+                path = os.path.join(folder, "x.txt")
+                with open(path, "w") as f:
+                    f.write(AWS_KEY)
+                response = {**bash_response("clean"), "persistedOutputPath": path}
+                with self.subTest(folder=folder):
+                    run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+                    with open(path) as f:
+                        self.assertEqual(f.read(), AWS_KEY)
+
+    def test_symlinks_out_of_the_saved_folder_are_not_followed(self):
+        with tempfile.TemporaryDirectory() as config, tempfile.TemporaryDirectory() as other:
+            folder = os.path.join(config, "projects", "p", "s", "tool-results")
+            os.makedirs(folder)
+            victim = os.path.join(other, "victim.txt")
+            with open(victim, "w") as f:
+                f.write(AWS_KEY)
+            link = os.path.join(folder, "out.txt")
+            os.symlink(victim, link)
+            response = {**bash_response("clean"), "persistedOutputPath": link}
+            run_hook(HOOK, post(response), env={"CLAUDE_CONFIG_DIR": config})
+            with open(victim) as f:
+                self.assertEqual(f.read(), AWS_KEY)
+            self.assertTrue(os.path.islink(link))
+
+    def test_the_bash_output_shape_is_kept(self):
+        new = self.replacement(bash_response("a " + AWS_KEY, "b " + GITHUB_PAT))
+        self.assertEqual(new, bash_response("a " + REDACTED, "b " + REDACTED))
 
     def test_nested_and_string_responses_are_walked(self):
         self.assertRedacted(f"plain string {AWS_KEY}", AWS_KEY)
         self.assertRedacted({"content": [{"text": f"x {GITHUB_PAT}"}]}, GITHUB_PAT)
 
-    def test_stderr_is_redacted_and_labelled(self):
-        reason = self.assertRedacted({"stdout": "ok", "stderr": f"leak {AWS_KEY}"}, AWS_KEY)
-        self.assertIn("---stderr---", reason)
+    def test_stderr_is_redacted(self):
+        new = self.assertRedacted(bash_response("ok", f"leak {AWS_KEY}"), AWS_KEY)
+        self.assertEqual(new["stdout"], "ok")
 
     def test_clean_output_passes_through(self):
         for response in (
             {"stdout": "total 0\nREADME.md", "stderr": ""},
             {"stdout": "GITHUB_TOKEN is not set"},
             {"stdout": "sk-short"},
+            # Code, comparisons and line breaks are not assignments.
+            {"stdout": 'PUSH_KEY = re.compile(r"remote\\..+\\.push", re.I | re.S)'},
+            {"stdout": "+INCLUDE_KEY = re.compile(r'include', re.I)"},
+            {"stdout": 'API_KEY = os.environ["API_KEY"]'},
+            {"stdout": "token = get_token()\nif API_KEY == expected:"},
+            {"stdout": "DEPLOY_KEY\n= value on the next line"},
+            # References to a secret, not the secret.
+            {"stdout": "export GITHUB_TOKEN=$(gh auth token)"},
+            {"stdout": "API_KEY=$API_KEY ./run\nDB_PASSWORD=${DB_PASSWORD}"},
+            {"stdout": "AWS_SECRET=<your-secret-here>"},
+            {"stdout": "git clone https://x-access-token:$GH_TOKEN@github.com/o/r"},
+            {"stdout": "postgres://app:${PGPASS}@db/app"},
+            {"stdout": "DB_PASSWORD = settings.get(\"db\")\nAPI_KEY = keys[0]"},
+            {"stdout": "https://user@github.com/o/r.git and http://host:8080/path"},
             "AKIA too short",
             [],
             42,
@@ -85,6 +224,46 @@ class RedactSecretsTest(unittest.TestCase):
             with self.subTest(response=response):
                 res = run_hook(HOOK, post(response))
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
+
+    def test_chezmoi_diff_of_the_hooks_passes_through(self):
+        # The output that tripped the hook: a diff of git-safety.py's regex constants.
+        diff = (
+            "diff --git a/.claude/hooks/_hookio.py b/.claude/hooks/_hookio.py\n"
+            "--- a/.claude/hooks/git-safety.py\n+++ b/.claude/hooks/git-safety.py\n"
+            '@@ -78,6 +95,9 @@ PUSH_KEY = re.compile(r"remote\\..+\\.push", re.I | re.S)\n'
+            ' MIRROR_KEY = re.compile(r"remote\\..+\\.mirror", re.I | re.S)\n'
+            ' ALIAS_KEY = re.compile(r"alias\\..+", re.I | re.S)\n'
+            " FORCING_KEYS = (PUSH_KEY, MIRROR_KEY, ALIAS_KEY)\n"
+            '+INCLUDE_KEY = re.compile(r"include(?:if\\..+)?\\.path", re.I | re.S)\n'
+            ' ENV_CONFIG_KEY = re.compile(r"GIT_CONFIG_KEY_\\d+=(.*)", re.S)\n'
+            "verify ok\nlive git-safety.py matches master\n"
+        )
+        res = run_hook(HOOK, post(bash_response(diff)))
+        self.assertTrue(res.allowed, res.stdout)
+
+    def test_the_hook_source_passes_through(self):
+        # Reading the hooks or their tests must not trip the hook.
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.path.join(here, "..", "dot_claude", "hooks", "executable_" + HOOK),
+                     os.path.join(here, "..", "dot_claude", "hooks", "executable_git-safety.py"),
+                     __file__):
+            with self.subTest(path=os.path.basename(path)), open(path) as f:
+                res = run_hook(HOOK, post(bash_response(f.read())))
+                self.assertTrue(res.allowed, res.stdout[:300])
+
+    def test_pem_blocks_are_each_replaced(self):
+        new = self.replacement(bash_response(f"a\n{PEM}\nb\n{PEM}\nc"))
+        self.assertEqual(new["stdout"], f"a\n{REDACTED}\nb\n{REDACTED}\nc")
+
+    def test_many_unterminated_pem_headers_finish_quickly(self):
+        # grep output for key headers: a BEGIN on every line and no END. The hook
+        # must finish well inside its timeout, or the output goes through as is.
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        lines = "".join(f"src/f{i}.txt:{header}\n" for i in range(20000))
+        start = time.monotonic()
+        new = self.replacement(bash_response(lines + f"tail {AWS_KEY}"))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(new["stdout"], lines + f"tail {REDACTED}")
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_name": "Bash"}):

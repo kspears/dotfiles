@@ -1,11 +1,30 @@
 #!/usr/bin/env python3
-"""Post-Bash hook: scan tool output for secret-shaped values; replace inline.
+"""Post-Bash hook: replace secret-shaped values in tool output before Claude sees it.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
-recursively, applies regex substitutions to known secret shapes, and — if
-anything matched — returns a `decision=block` result whose `reason` is the
-redacted output. That replaces what the model sees with a redacted version,
-keeping the structure of the output but blanking the values.
+recursively and applies regex substitutions to known secret shapes. If anything
+matched, returns the redacted response as `hookSpecificOutput.updatedToolOutput`
+(Claude Code 2.1.121 or later), which Claude gets instead of the original. The
+response keeps its own shape (for Bash: stdout, stderr, interrupted, isImage, and
+the rest): the docs warn that a replacement in another shape can let the original
+through.
+
+Output too large to show inline is saved to a tool-results file before this hook
+runs, and Claude is given its path. That file is redacted in place too (see
+redact_saved_output for what that relies on).
+
+What this does not cover:
+- A command that fails (most non-zero exits) runs PostToolUseFailure, not
+  PostToolUse, and that event cannot replace what Claude sees: its output reaches
+  Claude unredacted.
+- The command has already run, so the user's terminal and telemetry hold the
+  original; a command moved to the background reaches this hook with no output;
+  and Monitor's output does not pass through a Bash hook.
+- Every match runs in linear time, because a hook that times out lets the output
+  through: keep it that way when adding a pattern.
+
+Scope: like the secret-dump filter, this catches plain, literal forms of a secret,
+not every way of spelling one.
 
 If nothing matched, exits 0 silently and the original output passes through.
 """
@@ -13,19 +32,39 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import allow, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
+# Largest saved output this hook rewrites. Claude Code's tools reference says a saved
+# output is truncated past 64 MiB; redacting one takes about 5 s, inside the timeout.
+MAX_SAVED_BYTES = 64 * 1024 * 1024
 
-# Env-assignment patterns: NAME=value where NAME ends in a secret-bearing suffix.
+# NAME=value where NAME ends in a secret-bearing suffix, or is PGPASSWORD. The `=`
+# may have spaces or tabs around it, as in an INI file such as ~/.aws/credentials,
+# but not a line break, and is not `==`.
 ENV_ASSIGN = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD))"
-    r"(\s*=\s*)"
-    r"([^\s\"',]+)",
+    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)|PGPASSWORD)"
+    r"([ \t]*=(?!=)[ \t]*)([^\s\"',]+)",
     re.I,
 )
+
+# The password in a URL's user info: what follows `user:`, up to the last `@` before
+# the host. The scheme is capped in length so a long run of `a.a.a.` stays linear.
+URL_PASSWORD = re.compile(
+    r"\b([a-z][a-z0-9+.-]{0,31}://[^\s:/@\"']+:)([^\s/\"']+)(@)", re.I
+)
+
+# A whole value that refers to a secret instead of holding one: a shell substitution
+# or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
+# an upper-case name counts unbraced, so a literal such as `$k9fake` is redacted.
+REFERENCE = re.compile(r"\$\(.*|\$[A-Z_][A-Z0-9_]*|\$\{\w+\}|<[^\s<>]*>")
+# Code, when the `=` has a space or tab on either side: a call or subscript such as
+# `PUSH_KEY = re.compile(...)` or `API_KEY = os.environ["X"]`. With a bare `=` it is
+# read as a literal, since a generated password can hold `(` or `[`.
+CODE = re.compile(r"[\w.]*[(\[]")
 
 # Known opaque secret shapes — match-and-replace the full token.
 SHAPE_PATTERNS = [
@@ -34,31 +73,59 @@ SHAPE_PATTERNS = [
     re.compile(r"\bghp_[A-Za-z0-9]{36}\b"),                  # GitHub PAT
     re.compile(r"\bgho_[A-Za-z0-9]{36}\b"),                  # GitHub OAuth
     re.compile(r"\bAKIA[A-Z0-9]{16}\b"),                     # AWS access key
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-    ),  # PEM-encoded private keys (SSH, PGP, etc.)
 ]
+
+# PEM private keys (RSA, OpenSSH, PKCS#8, ...) and PGP private key blocks.
+PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+
+
+def redact_pem(text: str) -> tuple[str, int]:
+    """Replace each BEGIN...END private key block with REDACTED.
+
+    Linear, unlike a single `BEGIN[\\s\\S]*?END` regex, which rescans to the end of
+    the text from every BEGIN without an END: grep output with thousands of BEGIN
+    lines took long enough for the hook to time out, which lets the output through.
+    Once a BEGIN has no END after it, no later BEGIN does either.
+    """
+    out, pos, n = [], 0, 0
+    while (begin := PEM_BEGIN.search(text, pos)) and (end := PEM_END.search(text, begin.end())):
+        out += [text[pos:begin.start()], REDACTED]
+        pos, n = end.end(), n + 1
+    out.append(text[pos:])
+    return "".join(out), n
 
 
 def redact_text(text: str) -> tuple[str, bool]:
     """Return (text, changed). Replace matches with REDACTED."""
     if not isinstance(text, str) or not text:
         return text, False
-    changed = False
+    count = 0
 
-    def env_repl(m: re.Match) -> str:
-        nonlocal changed
-        changed = True
-        return f"{m.group(1)}{m.group(2)}{REDACTED}"
+    def assignment(m: re.Match) -> str:
+        nonlocal count
+        name, eq, value = m.groups()
+        if REFERENCE.fullmatch(value) or (eq != "=" and CODE.match(value)):
+            return m.group(0)
+        count += 1
+        return f"{name}{eq}{REDACTED}"
 
-    text = ENV_ASSIGN.sub(env_repl, text)
+    def url(m: re.Match) -> str:
+        nonlocal count
+        if REFERENCE.fullmatch(m.group(2)):
+            return m.group(0)
+        count += 1
+        return f"{m.group(1)}{REDACTED}@"
 
+    # Key blocks first: a key stored as the value of a NAME= assignment would
+    # otherwise lose only its first word to the assignment rule.
+    text, count = redact_pem(text)
+    text = ENV_ASSIGN.sub(assignment, text)
+    text = URL_PASSWORD.sub(url, text)
     for pat in SHAPE_PATTERNS:
-        new_text, n = pat.subn(REDACTED, text)
-        if n:
-            changed = True
-            text = new_text
-    return text, changed
+        text, n = pat.subn(REDACTED, text)
+        count += n
+    return text, count > 0
 
 
 def walk_redact(node):
@@ -82,22 +149,42 @@ def walk_redact(node):
     return node, False
 
 
-def stringify_response(resp) -> str:
-    """Best-effort textual reconstruction of a tool_response for the model."""
-    if isinstance(resp, str):
-        return resp
-    if isinstance(resp, dict):
-        parts = []
-        for key in ("stdout", "output", "result", "content"):
-            v = resp.get(key)
-            if isinstance(v, str) and v:
-                parts.append(v)
-        stderr = resp.get("stderr")
-        if isinstance(stderr, str) and stderr.strip():
-            parts.append("---stderr---\n" + stderr)
-        if parts:
-            return "\n".join(parts)
-    return json.dumps(resp, indent=2)
+def redact_saved_output(resp) -> None:
+    """Redact the tool-results file a large output was saved to, in place.
+
+    Relies on how Claude Code saves large output, which its docs don't describe: the
+    `persistedOutputPath` field, and files in `<config>/projects/.../tool-results/`.
+    Only a file at such a path is rewritten. Anything unexpected leaves the file as it
+    is: the inline output is still redacted afterwards.
+    """
+    path = resp.get("persistedOutputPath") if isinstance(resp, dict) else None
+    if not isinstance(path, str) or not path:
+        return
+    try:
+        real = os.path.realpath(os.path.expanduser(path))
+        root = os.path.realpath(os.path.expanduser(
+            os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+        if (not real.startswith(os.path.join(root, "projects", ""))
+                or os.path.basename(os.path.dirname(real)) != "tool-results"
+                or not os.path.isfile(real) or os.path.getsize(real) > MAX_SAVED_BYTES):
+            return
+        # newline="" and surrogateescape keep every byte that isn't redacted.
+        with open(real, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            text, changed = redact_text(f.read())
+        if not changed:
+            return
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".redacting-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape",
+                           newline="") as f:
+                f.write(text)
+            os.chmod(tmp, os.stat(real).st_mode & 0o777)
+            os.replace(tmp, real)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except Exception:  # noqa: BLE001 - fail open, never lose the inline redaction
+        return
 
 
 def main() -> None:
@@ -107,19 +194,17 @@ def main() -> None:
     if resp is None:
         allow()
 
+    redact_saved_output(resp)
     resp, changed = walk_redact(resp)
     if not changed:
         allow()
 
-    redacted_body = stringify_response(resp)
-    reason = (
-        "[redact-secrets hook] the tool output contained values matching "
-        "secret-bearing patterns (API keys, env-var assignments ending in "
-        "_TOKEN/_KEY/_SECRET/_PASS/_PASSWORD, or PEM private keys). Values "
-        "replaced with [REDACTED]. Redacted output follows:\n\n"
-        + redacted_body
-    )
-    print(json.dumps({"decision": "block", "reason": reason}))
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": resp,
+        }
+    }))
 
 
 if __name__ == "__main__":

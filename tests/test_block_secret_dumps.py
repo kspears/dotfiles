@@ -42,6 +42,14 @@ DENIED = [
     ("kubectl get secret/db-creds -o yaml", "kubectl get secret"),
     ("kubectl get configmaps,secrets -o yaml", "kubectl get secret"),
     ("sudo /usr/local/bin/kubectl get -o=json secrets", "kubectl get secret"),
+    # Every namespace, and -o in a cluster of shorthands.
+    ("kubectl get secrets -A -o yaml", "kubectl get secret"),
+    ("kubectl get secrets --all-namespaces -o yaml", "kubectl get secret"),
+    ("kubectl get secrets -Ao yaml", "kubectl get secret"),
+    ("kubectl get secrets -Aojson", "kubectl get secret"),
+    ("kubectl get secret -Ao=yaml", "kubectl get secret"),
+    ("kubectl get -Ao json secrets", "kubectl get secret"),
+    ("kubectl get secrets -An prod -o yaml", "kubectl get secret"),
     ("ps e", "`ps e`"),
     ("ps eww", "`ps e`"),
     ("ps auxe", "`ps e`"),
@@ -63,6 +71,40 @@ DENIED = [
     ("ps >/tmp/o e", "`ps e`"),
     ("echo https://x/#a; ps eww", "`ps e`"),
     ("watch -n 5 ps e", "`ps e`"),
+    # macOS: -C is a flag there, so -E after it still prints environments.
+    ("ps -CE", "`ps e`"),
+    ("ps -CaE", "`ps e`"),
+    # ps run inside a container.
+    ("docker exec web ps eww", "`ps e`"),
+    ("docker exec -it web ps e", "`ps e`"),
+    ("docker exec -e FOO=1 -u root -w /app web ps auxe", "`ps e`"),
+    ("docker exec web ps -E", "`ps e`"),
+    ("docker compose exec web ps eww", "`ps e`"),
+    ("podman exec web ps eww", "`ps e`"),
+    ("sudo docker exec web ps eww", "`ps e`"),
+    ("ssh host docker exec web ps eww", "`ps e`"),
+    ("kubectl exec pod -- ps eww", "`ps e`"),
+    ("kubectl exec -it pod -c app -- ps eww", "`ps e`"),
+    ("kubectl -n prod exec pod -- ps e", "`ps e`"),
+    ("docker container exec web ps eww", "`ps e`"),
+    ("podman container exec web ps e", "`ps e`"),
+    ("docker exec -itu root web ps e", "`ps e`"),
+    ("docker exec web sudo ps eww", "`ps e`"),
+    ("docker -l debug exec web ps e", "`ps e`"),
+    ("docker compose --ansi never exec web ps e", "`ps e`"),
+    ("kubectl --cluster prod exec pod -- ps eww", "`ps e`"),
+    ("kubectl exec pod -c app ps e", "`ps e`"),
+    ("docker compose --progress plain exec web ps e", "`ps e`"),
+    ("container exec web ps eww", "`ps e`"),
+    ("crictl exec -it abc123 ps e", "`ps e`"),
+    ("lxc exec c1 -- ps eww", "`ps e`"),
+    ("crictl -r unix:///run/c.sock exec abc123 ps e", "`ps e`"),
+    ("docker exec a docker exec b ps e", "`ps e`"),
+    ("ps -Cu e", "`ps e`"),
+    ("incus exec c1 --user 0 -- ps e", "`ps e`"),
+    # kubectl's other subcommands don't hide a wrapped ps.
+    ("sudo kubectl debug pod -it --image=busybox -- ps e", "`ps e`"),
+    ("ssh host kubectl run t --rm -it --image=busybox -- ps e", "`ps e`"),
     ("kubectl get -n x secret 2>/dev/null -o yaml", "kubectl get secret"),
     ('echo "$(ps eww)"', "`ps e`"),
     ('OUT="`ps auxe`"', "`ps e`"),
@@ -151,6 +193,25 @@ ALLOWED = [
     "kubectl -n secrets get pods -o yaml",
     "kubectl get pods -n secret -o json",
     "kubectl get pods -o json && echo secret",
+    "kubectl get secrets -A",
+    "kubectl get secrets -An prod",
+    "kubectl get secrets -Ao wide",
+    "kubectl get pods -Ao yaml",
+    "kubectl get secrets -Ao jsonpath='{.items[*].metadata.name}'",
+    "ps -C sleep",
+    "ps -Csleep",
+    "ps -g staff",
+    "ps -gE",
+    "ps -Ce",
+    "docker exec web ps aux",
+    "docker exec web grep ps e",
+    "docker exec -it web sh",
+    "kubectl exec pod -- grep ps e",
+    "kubectl exec -it pod -- ps aux",
+    "lxc exec c1 -- ps aux",
+    "container ls",
+    "crictl ps -a",
+    "docker logs web | grep 'ps e'",
     "op item list",
     "op signin",
     "printenv PATH",
@@ -183,6 +244,14 @@ class BlockSecretDumpsTest(unittest.TestCase):
             with self.subTest(command=command):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
+
+    def test_deeply_nested_execs_finish_cleanly(self):
+        # Not a plain form, so either verdict is fine, but the hook must not crash.
+        for command in ("docker exec web " * 1000 + "ps e",
+                        "ssh h " + "kubectl exec pod -- " * 20000 + "uptime"):
+            with self.subTest(command=command[:40]):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertEqual(res.returncode, 0, res.stderr[-300:])
 
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_input": None},
