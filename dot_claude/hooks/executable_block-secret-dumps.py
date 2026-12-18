@@ -307,10 +307,26 @@ TEXT_RULES = [
         KUBECTL_REASON,
     ),
     (
-        re.compile(r"\bop\s+(?:read|item\s+get)\b", re.I).search,
+        re.compile(r"\bop(?:-agent)?\s+(?:read|item\s+get)\b", re.I).search,
         "`op read` / `op item get` retrieves secret values from 1Password into the "
         "shell. Don't fetch secret values into the transcript; ask the user to paste "
         "the value directly when actually needed.",
+    ),
+    (
+        # op-agent's service account token. Without -w/-g, `security` prints only
+        # the item's attributes, which is a safe existence check.
+        lambda text: all(
+            re.search(p, text)
+            for p in (
+                r"\bsecurity\s+find-generic-password\b",
+                r"\bop-service-account\b",
+                r"(?<!\S)-[a-zA-Z]*[wg]",
+            )
+        ),
+        "That prints the 1Password service account token stored for op-agent. "
+        "Run `op-agent run --env-file=... -- <cmd>` to use the secrets it reaches "
+        "instead; check the item exists with `security find-generic-password -s "
+        "op-service-account` (no -w).",
     ),
     (
         head_then_tail(

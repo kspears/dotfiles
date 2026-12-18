@@ -73,6 +73,7 @@ SHAPE_PATTERNS = [
     re.compile(r"\bghp_[A-Za-z0-9]{36}\b"),                  # GitHub PAT
     re.compile(r"\bgho_[A-Za-z0-9]{36}\b"),                  # GitHub OAuth
     re.compile(r"\bAKIA[A-Z0-9]{16}\b"),                     # AWS access key
+    re.compile(r"\bops_[A-Za-z0-9_+/=-]{50,}"),              # 1Password service account
 ]
 
 # PEM private keys (RSA, OpenSSH, PKCS#8, ...) and PGP private key blocks.
