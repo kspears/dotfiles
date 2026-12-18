@@ -121,8 +121,8 @@ allow = [
 ]
 
 # Always ask, whatever the allow list says: an apply changes live infrastructure,
-# and a direct `op-agent run` hands a vault secret to whatever command follows
-# with no 1Password prompt. Spellings with flags before the target are listed
+# and a direct `op-agent run` or `op-agent inject` hands a vault secret to
+# whatever follows with no 1Password prompt. Spellings with flags before the target are listed
 # because the broad `Bash(make *)` allow would otherwise approve them.
 ask = [
     "Bash(make apply)",
@@ -135,6 +135,8 @@ ask = [
     "Bash(tofu * apply *)",
     "Bash(op-agent run *)",
     "Bash(*/op-agent run *)",
+    "Bash(op-agent inject*)",
+    "Bash(*/op-agent inject*)",
 ]
 
 managed = {

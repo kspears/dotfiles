@@ -13,7 +13,9 @@
 #
 # `run` accepts only `op-agent run [--option[=value]...] -- command [args...]`:
 # op runs the first non-option argument whether or not `--` precedes it, so
-# anything else could start a command before the token is stripped.
+# anything else could start a command before the token is stripped. An env file
+# that names OP_SERVICE_ACCOUNT_TOKEN is refused, because op expands variables
+# in env files from its own environment, which holds the token.
 #
 # What this does and doesn't protect: for `op run`, the token is removed from
 # the child's environment, so a wrapped program (often third-party code) can't
@@ -21,6 +23,8 @@
 # against hostile code running as you: any such process can read the Keychain
 # item itself. Grant the service account only what you'd accept that for.
 set -eu
+# Never trace: `sh -x op-agent` would print the token.
+set +x
 
 OP=/opt/homebrew/bin/op
 SECURITY=/usr/bin/security
@@ -54,6 +58,17 @@ run)
 			case "$arg" in
 			--help | -h) exec "$OP" run --help ;;
 			--) seen=1 && set -- "$@" -- /usr/bin/env -u OP_SERVICE_ACCOUNT_TOKEN ;;
+			--env-file | --environment | --account | --config | --session | --format | --encoding)
+				usage "write '$arg' as $arg=value" ;;
+			--env-file=*)
+				f=${arg#--env-file=}
+				[ -r "$f" ] || usage "can't read env file '$f'"
+				if /usr/bin/grep -q OP_SERVICE_ACCOUNT_TOKEN "$f"; then
+					usage "env file '$f' names OP_SERVICE_ACCOUNT_TOKEN, which op would expand to the token"
+				fi
+				set -- "$@" "$arg"
+				;;
+			-) usage "'-' before '--': put the command after '--'" ;;
 			-*) set -- "$@" "$arg" ;;
 			*) usage "'$arg' before '--': write options as --option=value and put the command after '--'" ;;
 			esac
@@ -75,15 +90,16 @@ run)
 esac
 
 account=${USER:-$(/usr/bin/id -un)}
+errfile=$(/usr/bin/mktemp)
+trap '/bin/rm -f "$errfile"' EXIT
 rc=0
-token=$("$SECURITY" find-generic-password -a "$account" -s op-service-account -w 2>/dev/null) || rc=$?
+token=$("$SECURITY" find-generic-password -a "$account" -s op-service-account -w 2>"$errfile") || rc=$?
 if [ "$rc" -eq 44 ]; then
 	echo "op-agent: no Keychain item 'op-service-account'. Store the token with:" >&2
 	store_hint
 	exit 1
 elif [ "$rc" -ne 0 ]; then
-	err=$("$SECURITY" find-generic-password -a "$account" -s op-service-account -w 2>&1 >/dev/null || true)
-	echo "op-agent: reading Keychain item 'op-service-account' failed (security exit $rc): $err" >&2
+	echo "op-agent: reading Keychain item 'op-service-account' failed (security exit $rc): $(cat "$errfile")" >&2
 	echo "op-agent: the usual causes are a locked keychain or an SSH session with no GUI access." >&2
 	exit 1
 fi
@@ -95,4 +111,6 @@ if [ -z "$token" ]; then
 fi
 export OP_SERVICE_ACCOUNT_TOKEN="$token"
 unset token
+/bin/rm -f "$errfile"
+trap - EXIT
 exec "$OP" "$@"

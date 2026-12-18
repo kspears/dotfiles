@@ -19,7 +19,7 @@ OPENAI = "sk-" + "proj-" + "b" * 40
 GITHUB_PAT = "ghp" + "_" + "c" * 36
 GITHUB_OAUTH = "gho" + "_" + "d" * 36
 AWS_KEY = "AKIA" + "E" * 16
-OP_SERVICE_ACCOUNT = "ops" + "_" + "eyJ" + "f" * 80
+OP_SERVICE_ACCOUNT = "ops" + "_" + "eyJ" + "f" * 20 + "+/" + "g" * 60 + "=="
 PEM = (
     "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n"
     "ZmFrZS1rZXktbWF0ZXJpYWw=\n"
