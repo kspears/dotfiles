@@ -276,15 +276,25 @@ def reads_proc_environ(text: str) -> bool:
 # The Bash side of the Read deny rules in modify_private_settings.json.tmpl: a
 # command that prints a file, given the file by name. Templates such as
 # `.env.example` stay readable, and so does a command that reads without printing
-# the values, such as `cut -d= -f1 .env` or `sed -i ... .env`.
+# the values, such as `cut -d= -f1 .env`, `sed -i ... .env` or `grep -c NAME .env`.
 ENV_TEMPLATES = {"example", "sample", "template", "dist"}
 SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
 READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
            "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
            "sort"}
+# Searchers, whose first operand is the pattern unless -e or -f gives it.
+SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
+PATTERN_FLAGS = {"-e", "-f", "--regexp", "--file"}
+# Options under which a searcher or diff prints no line of the file: a count, file
+# names, or only an exit status.
+QUIET_SHORT = set("cqlL")
+QUIET_LONG = {"--count", "--quiet", "--silent", "--files-with-matches",
+              "--files-without-match", "--brief"}
 # A word that may name a secret file: the argv rules are skipped without one.
 SECRET_HINT = re.compile(r"\.env|\.pem|\.key|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|credentials")
-INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([^\s;&|<>()]+)")
+# `< file`, with the file a plain path, quoted or not, and then the end of the word,
+# so `x < ".env.local",` in the body of a here-document is not read as a redirect.
+INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([\"']?)([\w./~@+$-]+)\1(?=[\s;&|)]|$)")
 
 
 def is_secret_file(word: str) -> bool:
@@ -305,16 +315,32 @@ def prints_secret_file(argvs) -> bool:
             continue
         wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
         for i in range(lead, len(argv)):
-            if command_name(argv[i]) in READERS and (i == lead or wrapped):
-                if any(is_secret_file(a) for a in argv[i + 1:]):
+            reader = command_name(argv[i])
+            if reader in READERS and (i == lead or wrapped):
+                if any(is_secret_file(a) for a in operands(reader, argv[i + 1:])):
                     return True
                 break
     return False
 
 
+def operands(reader: str, args) -> list:
+    """The file operands of a reader that prints file content: none under a quiet
+    option, and a searcher's pattern left out (`git ls-files | grep -x .env`)."""
+    options = [a for a in args if a.startswith("-")]
+    if reader in SEARCHERS | {"diff"} and any(
+            a in QUIET_LONG or (not a.startswith("--") and QUIET_SHORT & set(a[1:]))
+            for a in options):
+        return []
+    words = [a for a in args if not a.startswith("-")]
+    if reader in SEARCHERS and not any(
+            a in PATTERN_FLAGS or a.startswith(("--regexp=", "--file=")) for a in options):
+        words = words[1:]
+    return words
+
+
 def redirects_secret_file(text: str) -> bool:
     """`cat < .env`: the argv split drops a redirection's target, so check it here."""
-    return any(is_secret_file(m.group(1)) for m in INPUT_REDIRECT.finditer(text))
+    return any(is_secret_file(m.group(2)) for m in INPUT_REDIRECT.finditer(text))
 
 
 SECRET_FILE_REASON = (

@@ -145,6 +145,10 @@ DENIED = [
     ("cat ~/.aws/credentials", "holds secrets"),
     ("tail credentials.json", "holds secrets"),
     ("diff .env .env.example", "holds secrets"),
+    ("grep -e API .env", "holds secrets"),
+    ("grep -o '^API_[A-Z_]*=.*' .env", "holds secrets"),
+    ("grep -n PROXMOX ~/code/app/.env", "holds secrets"),
+    ('cat < "./.env"', "holds secrets"),
 ]
 
 ALLOWED = [
@@ -263,6 +267,14 @@ ALLOWED = [
     "cat < input.txt",
     "cat <<EOF > notes.txt\nsee .env.example\nEOF",
     "cat dot_claude/hooks/executable_block-secret-dumps.py",
+    # A searcher's pattern, and options that print no line of the file.
+    "git ls-files | grep -x .env",
+    "grep -rIn 'routehook\\|routing.key' src",
+    "grep -c PROXMOX .env",
+    "grep -q '^API_KEY=' .env && echo set",
+    "rg -l TOKEN .env",
+    "diff -q .env .env.example",
+    "python3 - <<'EOF'\nfiles = [x < \".env.local\", y]\nEOF",
 ]
 
 
