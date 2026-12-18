@@ -8,9 +8,11 @@ URL passwords and known token formats. The NAME=value rules would hide ordinary
 code, such as a keyword argument named primary_key or api_key, and an Edit of such
 a line would then fail. Files that hold secrets by name, such as .env, are
 kept from Read and Grep by deny rules in settings.json and by block-secret-dumps.py.
-A Grep across a folder can still print lines of a .env variant those don't name,
-such as `.env.bak`: every value on those lines is replaced, whatever its name, since
-every value in a .env file may be a secret.
+Claude Code leaves files its deny rules name out of a Grep across a folder; such
+a Grep can still print lines of a variant they don't name, such as `.env.bak`.
+Telling which file a Grep line came from means parsing paths out of text that
+may hold dashes, digits and colons, so this is left as a known gap: add a name
+that matters to the deny rules.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
@@ -51,7 +53,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, deny, is_env_file, read_payload  # noqa: E402
+from _hookio import allow, deny, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 # Largest saved output this hook rewrites. Claude Code's tools reference says a saved
@@ -94,12 +96,6 @@ QUOTED_ASSIGN = re.compile(
 # ends the value or is followed by `/` or `:`.
 SHELL_EXPANSION = re.compile(
     r"\$(?:\{\w+(?:\}|:?[-=+?])|\(|(?:\d|[A-Z_][A-Z0-9_]*)(?=[/:]|$))")
-# The file a Grep content line comes from: a context line, `path-12-text`, or a
-# match line, `path:12:text` or `path:text`.
-GREP_CONTEXT = re.compile(r"(\S+?)-\d+-")
-GREP_MATCH = re.compile(r"([^:]*):(?:\d+:)?")
-# A .env line's value: everything after `NAME=` or `export NAME=`.
-ENV_VALUE = re.compile(r"([ \t]*(?:export[ \t]+)?[A-Za-z_][\w.]*[ \t]*=[ \t]*)(\S.*)")
 
 # A whole value that refers to a secret instead of holding one: a shell substitution
 # or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
@@ -206,22 +202,6 @@ def walk_redact(node, names: bool = True):
     return node, False
 
 
-def redact_env_lines(text: str) -> tuple[str, bool]:
-    """Replace the value on each line of Grep output that comes from a .env file."""
-    out, changed = [], False
-    for line in text.split("\n"):
-        m = GREP_CONTEXT.match(line)
-        if not (m and is_env_file(m[1])):
-            m = GREP_MATCH.match(line)
-        if m and is_env_file(m[1]):
-            value = ENV_VALUE.match(line, m.end())
-            if value and value[2].rstrip("\r") != REDACTED:
-                line = line[:value.end(1)] + REDACTED
-                changed = True
-        out.append(line)
-    return "\n".join(out), changed
-
-
 def redact_saved_output(resp, names: bool = True) -> None:
     """Redact the tool-results file a large output was saved to, in place.
 
@@ -307,10 +287,6 @@ def main() -> None:
     names = env.get("tool_name") not in ("Read", "Grep")
     redact_saved_output(resp, names)
     resp, changed = walk_redact(resp, names)
-    if env.get("tool_name") == "Grep" and isinstance(resp, dict) and isinstance(
-            resp.get("content"), str):
-        resp["content"], env_changed = redact_env_lines(resp["content"])
-        changed = changed or env_changed
     if not changed:
         allow()
 

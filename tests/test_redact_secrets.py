@@ -172,26 +172,6 @@ class RedactSecretsTest(unittest.TestCase):
                 res = run_hook(HOOK, post({"type": "text", "file": {"content": code}}, tool))
                 self.assertTrue(res.allowed, res.stdout)
 
-    def test_grep_lines_from_env_files_lose_every_value(self):
-        value = "fake" + "-value-12345"
-        code = ["app/main.py:5:    cache_" + "key=user_id",
-                'app/s.py-10-load_dotenv("/app/.env.local")']
-        env = ["app/.env.ci:3:STRIPE_SECRET_" + "KEY=" + value,
-               "app/.env.bak-4-DB_" + "PASSWORD=" + value,
-               "/app/.env.bak:PASSWORD=" + value,
-               "app/.env.ci:7:export SENTRY_DSN=https://" + value + "@o1.example.io/1"]
-        templates = [".env.example:1:API_" + "KEY=REPLACE_ME",
-                     "p/.env.example-2-API_" + "KEY=REPLACE_ME"]
-        content = "\n".join(env[:1] + code + env[1:] + templates + [""])
-        grep = {"mode": "content", "numFiles": 4, "filenames": [], "content": content}
-        new = self.assertRedacted(grep, value, tool="Grep")
-        lines = new["content"].split("\n")
-        self.assertEqual(lines[1:3], code)
-        self.assertEqual(lines[6:8], templates)
-        for line in lines[:1] + lines[3:6]:
-            self.assertTrue(line.endswith("=" + REDACTED), line)
-        self.assertTrue(lines[0].startswith("app/.env.ci:3:STRIPE_SECRET_"), lines[0])
-
     def test_url_passwords_keep_the_rest_of_the_url(self):
         for url, password in (
             ("postgres://app:" + "pgfake" + "@db.internal:5432/app", "pgfake"),
