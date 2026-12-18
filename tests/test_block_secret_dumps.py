@@ -302,6 +302,9 @@ ALLOWED = [
     "if [ -f .env ]; then echo present; fi",
     "cat .env.EXAMPLE",
     "cat .dev.vars.example",
+    "cat .env.tpl",
+    "head .env.defaults",
+    "rg --files .env.bak",
     "grep --files-with-matches TOKEN src",
     "python3 - <<'EOF'\nfiles = [x < \".env.local\", y]\nEOF",
 ]
@@ -330,6 +333,27 @@ class BlockSecretDumpsTest(unittest.TestCase):
             with self.subTest(command=command[:40]):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
+    def test_reads_of_secret_files_are_denied(self):
+        for tool, key, path in (("Read", "file_path", "/app/.env.bak"),
+                                ("Read", "file_path", "/app/.env"),
+                                ("Read", "file_path", "/home/u/.ssh/id_ed25519"),
+                                ("Grep", "path", "/app/.env.ci"),
+                                ("Grep", "path", "config/.dev.vars")):
+            with self.subTest(tool=tool, path=path):
+                res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                      "tool_input": {key: path, "pattern": "X"}})
+                self.assertTrue(res.denied, res.stdout + res.stderr)
+                self.assertIn("holds secrets", res.reason)
+        for tool, key, path in (("Read", "file_path", "/app/.env.example"),
+                                ("Read", "file_path", "/app/.env.tpl"),
+                                ("Read", "file_path", "/app/settings.py"),
+                                ("Grep", "path", "/app/src"),
+                                ("Grep", "path", None)):
+            with self.subTest(tool=tool, path=path):
+                res = run_hook(HOOK, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                      "tool_input": {key: path, "pattern": "X"}})
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
     def test_long_commands_finish_quickly(self):
         # Each matcher must stay linear: a hook that times out lets the command through.

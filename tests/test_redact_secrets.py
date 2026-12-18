@@ -125,9 +125,12 @@ class RedactSecretsTest(unittest.TestCase):
             with self.subTest(before=before):
                 new = self.assertRedacted(bash_response(before + value + after), value)
                 self.assertEqual(new["stdout"], before + REDACTED + after)
-        # A literal that starts with $ but is not a shell expansion.
-        new = self.assertRedacted(bash_response("DB_" + 'PASSWORD="$' + value + '!"'), value)
-        self.assertEqual(new["stdout"], "DB_" + 'PASSWORD="' + REDACTED + '"')
+        # Literals that start with $ but are not a shell expansion.
+        for literal in ("$" + value + "!", "$k9" + value, "${k9Q2xZfake"):
+            with self.subTest(literal=literal):
+                secret = literal.lstrip("${") if literal.startswith("${") else value
+                new = self.assertRedacted(bash_response("DB_" + f'PASSWORD="{literal}"'), secret)
+                self.assertEqual(new["stdout"], "DB_" + 'PASSWORD="' + REDACTED + '"')
 
     def test_quoted_values_in_code_pass_through(self):
         for text in (
@@ -143,6 +146,7 @@ class RedactSecretsTest(unittest.TestCase):
             'SSH_KEY="$HOME/.ssh/id_ed25519"',
             'DB_PASSWORD="${DB_PASSWORD:-changeme}"',
             'API_KEY="$API_KEY"',
+            'SSH_KEY="$1/id_rsa"',
         ):
             with self.subTest(text=text):
                 res = run_hook(HOOK, post(bash_response(text)))
@@ -168,18 +172,18 @@ class RedactSecretsTest(unittest.TestCase):
                 res = run_hook(HOOK, post({"type": "text", "file": {"content": code}}, tool))
                 self.assertTrue(res.allowed, res.stdout)
 
-    def test_a_read_of_an_unlisted_env_file_gets_every_rule(self):
+    def test_grep_lines_from_env_files_get_every_rule(self):
         value = "fake" + "-value-12345"
-        line = "DB_" + "PASSWORD=" + value + "\n"
-        for path, redacted in (("/app/.env.bak", True), ("/app/.dev.vars.staging", True),
-                               ("/app/.env.example", False), ("/app/settings.py", False)):
-            with self.subTest(path=path):
-                payload = post({"type": "text", "file": {"filePath": path, "content": line}},
-                               "Read")
-                payload["tool_input"] = {"file_path": path}
-                res = run_hook(HOOK, payload)
-                self.assertEqual(not res.allowed, redacted, res.stdout)
-                self.assertEqual(value in res.stdout, False)
+        code = "app/main.py:5:    cache_" + "key=user_id\n"
+        content = ("app/.env.ci:3:STRIPE_SECRET_" + "KEY=" + value + "\n" + code
+                   + "app/.env.bak-4-DB_" + "PASSWORD=" + value + "\n"
+                   + ".env.example:1:API_" + "KEY=REPLACE_ME\n")
+        grep = {"mode": "content", "numFiles": 3, "filenames": [], "content": content}
+        new = self.assertRedacted(grep, value, tool="Grep")
+        lines = new["content"].splitlines(keepends=True)
+        self.assertEqual(lines[1], code)
+        self.assertTrue(lines[3].endswith("REPLACE_ME\n"))
+        self.assertEqual(sum(REDACTED in line for line in lines), 2)
 
     def test_url_passwords_keep_the_rest_of_the_url(self):
         for url, password in (

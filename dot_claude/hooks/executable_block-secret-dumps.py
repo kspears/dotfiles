@@ -6,6 +6,11 @@ known secret-dumping patterns, returns a permissionDecision=deny payload with
 a short reason hinting at a safer alternative. Otherwise exits 0 silently so
 the tool call proceeds.
 
+On Read and Grep it denies a file that holds secrets, by the same names as the
+Bash rule for them (see is_secret_file), which reach past the deny rules in
+settings.json: those can't except templates, so they name only the usual .env
+variants.
+
 Scope: this is a seatbelt against accidental or careless dumps, not a sandbox.
 It matches the plain, literal forms of each command. Spellings built to evade it
 are out of scope: globs, braces or variables standing in for a name, and names
@@ -25,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_command, command_argvs, command_name, deny, lead_index,
-    read_payload,
+    WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
+    lead_index, read_payload,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -279,7 +284,6 @@ def reads_proc_environ(text: str) -> bool:
 # variant, such as `.env.bak`, not only the ones the deny rules name. Templates such
 # as `.env.example` stay readable, and so does a command that reads without printing
 # the values, such as `cut -d= -f1 .env`, `sed -i ... .env` or `grep -c NAME .env`.
-ENV_TEMPLATES = {"example", "sample", "template", "dist"}
 SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
 READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
            "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
@@ -309,9 +313,7 @@ INPUT_REDIRECT = re.compile(r"(?<!<)<[ \t]*([\"']?)([\w./~@+$-]+)\1(?=[\s;&|)]|$
 def is_secret_file(word: str) -> bool:
     word = word.strip("'\"")
     name = word.rsplit("/", 1)[-1]
-    if name in (".env", ".dev.vars") or name.startswith((".env.", ".dev.vars.")):
-        return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
-    return (name in SECRET_NAMES or name.endswith((".pem", ".key"))
+    return (is_env_file(name) or name in SECRET_NAMES or name.endswith((".pem", ".key"))
             or word.endswith(".aws/credentials"))
 
 
@@ -436,9 +438,24 @@ ARGV_RULES = [
 ]
 
 
+READ_REASON = (
+    "This file holds secrets (.env, .dev.vars, a private key, .netrc, cloud "
+    "credentials). Read a template such as `.env.example`, or ask the user for the "
+    "one value needed."
+)
+
+
 def main() -> None:
     # Fail open on malformed envelopes — better than spurious blocks.
-    cmd = bash_command(read_payload())
+    payload = read_payload()
+    if payload.get("tool_name") in ("Read", "Grep"):
+        tool_input = payload.get("tool_input")
+        path = tool_input.get("file_path") or tool_input.get("path") if isinstance(
+            tool_input, dict) else None
+        if isinstance(path, str) and is_secret_file(path):
+            deny(READ_REASON, PREFIX)
+        allow()
+    cmd = bash_command(payload)
     if not cmd:
         allow()
 

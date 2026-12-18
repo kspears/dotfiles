@@ -7,8 +7,9 @@ gets only the shapes that are secrets wherever they appear: private key blocks,
 URL passwords and known token formats. The NAME=value rules would hide ordinary
 code, such as a keyword argument named primary_key or api_key, and an Edit of such
 a line would then fail. Files that hold secrets by name, such as .env, are
-kept from Read and Grep by deny rules in settings.json instead; a Read of a .env or
-.dev.vars variant those rules don't name, such as `.env.bak`, gets every rule.
+kept from Read and Grep by deny rules in settings.json and by block-secret-dumps.py.
+A Grep across a folder can still print lines of a .env variant those don't name,
+such as `.env.bak`: those lines get every rule.
 
 Reads a PostToolUse JSON envelope on stdin. Walks the tool_response strings
 recursively and applies regex substitutions to known secret shapes. If anything
@@ -49,7 +50,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from _hookio import allow, deny, read_payload  # noqa: E402
+from _hookio import allow, deny, is_env_file, read_payload  # noqa: E402
 
 REDACTED = "[REDACTED]"
 # Largest saved output this hook rewrites. Claude Code's tools reference says a saved
@@ -87,11 +88,13 @@ QUOTED_ASSIGN = re.compile(
     re.I | re.M,
 )
 
-# The start of a double-quoted value that the shell expands: `${`, `$(`, `$1`, or a
-# variable name that ends the value or is followed by `/` or `:`.
-SHELL_EXPANSION = re.compile(r"\$(?:\{|\(|\d$|[A-Za-z_]\w*(?=[/:]|$))")
-# .env and .dev.vars files other than templates, by name.
-ENV_TEMPLATES = {"example", "sample", "template", "dist"}
+# The start of a double-quoted value that the shell expands: `${NAME}` or
+# `${NAME:-default}`, `$(`, `$1`, or, as in REFERENCE, an upper-case variable that
+# ends the value or is followed by `/` or `:`.
+SHELL_EXPANSION = re.compile(r"\$(?:\{\w+(?:\}|:?[-=+?])|\(|\d|[A-Z_][A-Z0-9_]*(?=[/:]|$))")
+# The file a Grep content line comes from: `path:12:text`, `path:text`, or a context
+# line, `path-12-text`.
+GREP_CONTEXT = re.compile(r"(\S+?)-\d+-")
 
 # A whole value that refers to a secret instead of holding one: a shell substitution
 # or variable (`$(gh auth token)`, `$TOKEN`, `${TOKEN}`) or a `<placeholder>`. Only
@@ -198,11 +201,16 @@ def walk_redact(node, names: bool = True):
     return node, False
 
 
-def is_env_file(path) -> bool:
-    name = os.path.basename(path) if isinstance(path, str) else ""
-    if not (name in (".env", ".dev.vars") or name.startswith((".env.", ".dev.vars."))):
-        return False
-    return name.rsplit(".", 1)[-1].lower() not in ENV_TEMPLATES
+def redact_env_lines(text: str) -> tuple[str, bool]:
+    """Apply every rule to the lines of Grep output that come from a .env file."""
+    out, changed = [], False
+    for line in text.splitlines(keepends=True):
+        context = GREP_CONTEXT.match(line)
+        if is_env_file(line.split(":", 1)[0]) or (context and is_env_file(context[1])):
+            line, c = redact_text(line)
+            changed = changed or c
+        out.append(line)
+    return "".join(out), changed
 
 
 def redact_saved_output(resp, names: bool = True) -> None:
@@ -287,11 +295,13 @@ def main() -> None:
     if resp is None:
         allow()
 
-    tool_input = env.get("tool_input")
-    names = env.get("tool_name") not in ("Read", "Grep") or (
-        isinstance(tool_input, dict) and is_env_file(tool_input.get("file_path")))
+    names = env.get("tool_name") not in ("Read", "Grep")
     redact_saved_output(resp, names)
     resp, changed = walk_redact(resp, names)
+    if env.get("tool_name") == "Grep" and isinstance(resp, dict) and isinstance(
+            resp.get("content"), str):
+        resp["content"], env_changed = redact_env_lines(resp["content"])
+        changed = changed or env_changed
     if not changed:
         allow()
 
