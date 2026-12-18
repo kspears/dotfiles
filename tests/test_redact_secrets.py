@@ -117,6 +117,9 @@ class RedactSecretsTest(unittest.TestCase):
             ('     3\tAPI_KEY="', '"'),            # cat -n, as Read prints
             ('docker run -e API_KEY="', '"'),
             ('API_KEY="', '"\r'),                  # CRLF line ending
+            ('+API_TOKEN="', '"'),                   # a diff
+            ('-API_TOKEN="', '"'),
+            ('config.sh-12-API_TOKEN="', '"'),       # grep context
         ):
             with self.subTest(before=before):
                 new = self.assertRedacted(bash_response(before + value + after), value)
@@ -175,7 +178,8 @@ class RedactSecretsTest(unittest.TestCase):
                             ("schemes", "a://b:" * 80000), ("names", "A_KEY " * 80000),
                             ("equals", "=" * 400000),
                             ("quoted", 'A_KEY="x ' * 60000),
-                            ("lines", 'A_KEY="x"y\n' * 60000)):
+                            ("lines", 'A_KEY="x"y\n' * 60000),
+                            ("comments", (" A_" + 'KEY="x" #') * 64000)):
             with self.subTest(label):
                 start = time.monotonic()
                 res = run_hook(HOOK, post(bash_response(text + " AWS " + AWS_KEY)))

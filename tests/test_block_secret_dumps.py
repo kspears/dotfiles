@@ -153,6 +153,16 @@ DENIED = [
     ("diff -c .env .env.example", "holds secrets"),
     ("diff -l .env .env.example", "holds secrets"),
     ("rg -L TOKEN .env", "holds secrets"),
+    # After a reserved word, and the other plain readers.
+    ("if [ -f .env ]; then cat .env; fi", "holds secrets"),
+    ("for f in a; do head .env; done", "holds secrets"),
+    ("{ cat .env; }", "holds secrets"),
+    ("! cat .env.local", "holds secrets"),
+    ("sed -n '1,20p' .env", "holds secrets"),
+    ("sed -e p .env", "holds secrets"),
+    ("jq . credentials.json", "holds secrets"),
+    ("paste .env", "holds secrets"),
+    ("grep -eTOKEN .env", "holds secrets"),
 ]
 
 ALLOWED = [
@@ -279,6 +289,10 @@ ALLOWED = [
     "rg -l TOKEN .env",
     "diff -q .env .env.example",
     "diff --brief .env .env.example",
+    "sed -i.bak 's/^A=.*/A=1/' .env",
+    "sed --in-place 's/^A=.*/A=1/' .env",
+    "jq '.env' package.json",
+    "if [ -f .env ]; then echo present; fi",
     "cat .env.EXAMPLE",
     "python3 - <<'EOF'\nfiles = [x < \".env.local\", y]\nEOF",
 ]

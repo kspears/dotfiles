@@ -281,10 +281,13 @@ ENV_TEMPLATES = {"example", "sample", "template", "dist"}
 SECRET_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "credentials.json"}
 READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", "strings",
            "xxd", "od", "hexdump", "base64", "grep", "egrep", "fgrep", "rg", "ag", "diff",
-           "sort"}
-# Searchers, whose first operand is the pattern unless -e or -f gives it.
-SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
-PATTERN_FLAGS = {"-e", "-f", "--regexp", "--file"}
+           "sort", "paste", "jq", "sed"}
+# Readers whose first operand is a pattern, script or filter, unless an option gives
+# it (`-e`, `-f`, also attached as in `-eTOKEN`).
+SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
+PATTERN_LONG = ("--regexp", "--file", "--expression", "--from-file")
+# Words that can come before a command: `then cat .env`, `{ cat .env; }`.
+RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"}
 # Options under which a searcher or diff prints no line of the file: a count, file
 # names, or only an exit status. Each tool's own, since a letter can mean something
 # else elsewhere (`diff -c` prints a context diff, `rg -L` follows links).
@@ -312,6 +315,10 @@ def prints_secret_file(argvs) -> bool:
     """A reader as the command, or after a wrapper (`sudo cat .env`), with a secret
     file among its arguments."""
     for argv in argvs:
+        start = 0
+        while start < len(argv) and argv[start] in RESERVED:
+            start += 1
+        argv = argv[start:]
         lead = lead_index(argv)
         if lead == len(argv):
             continue
@@ -327,16 +334,22 @@ def prints_secret_file(argvs) -> bool:
 
 def operands(reader: str, args) -> list:
     """The file operands of a reader that prints file content: none under a quiet
-    option, and a searcher's pattern left out (`git ls-files | grep -x .env`)."""
+    option or `sed -i`, and a searcher's pattern left out
+    (`git ls-files | grep -x .env`)."""
     options = [a for a in args if a.startswith("-")]
+    short = [a[1:] for a in options if not a.startswith("--")]
+    if reader == "sed" and ("--in-place" in options or any("i" in s for s in short)
+                            or any(a.startswith("--in-place=") for a in options)):
+        return []
     quiet = set(QUIET_SHORT.get(reader, ""))
     if quiet and any(
             a in QUIET_LONG or (not a.startswith("--") and quiet & set(a[1:]))
             for a in options):
         return []
     words = [a for a in args if not a.startswith("-")]
-    if reader in SEARCHERS and not any(
-            a in PATTERN_FLAGS or a.startswith(("--regexp=", "--file=")) for a in options):
+    if reader in SEARCHERS and not (
+            any(a.startswith(PATTERN_LONG) for a in options)
+            or any("e" in s or "f" in s for s in short)):
         words = words[1:]
     return words
 

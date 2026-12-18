@@ -63,13 +63,15 @@ URL_PASSWORD = re.compile(
 )
 
 # The quoted form of a .env line: `NAME="value"`, `export NAME='value'`. Unlike the
-# unquoted form it needs a bare `=`, a start after a line break, whitespace or `:`
-# (the `file:line:` grep prints), and nothing after the closing quote but a comment.
+# unquoted form it needs a bare `=`, a start after a line break, whitespace, `:` or
+# `-` (the `file:line:` and `file-line-` grep prints) or `+` (a diff), and nothing
+# after the closing quote but a comment. Only the start of a comment is looked at,
+# not the rest of the line, which a line of many matches would rescan from each.
 # So code such as `SORT_KEY = "name"`, `f(sort_key="name")` or `sort_key="name",`
 # is left alone.
 QUOTED_ASSIGN = re.compile(
-    r"(?:^|(?<=[\s:]))([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)"
-    r"|PGPASSWORD)=(?:\"([^\"\n]+)\"|'([^'\n]+)')(?=[ \t\r]*(?:#[^\n]*)?$)",
+    r"(?:^|(?<=[\s:+-]))([A-Za-z_][A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASS|_PASSWORD)"
+    r"|PGPASSWORD)=(?:\"([^\"\n]+)\"|'([^'\n]+)')(?=[ \t\r]*(?:#|$))",
     re.I | re.M,
 )
 
