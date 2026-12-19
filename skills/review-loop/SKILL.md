@@ -29,8 +29,8 @@ what it did live.
   agents and no separate proof.
 - **Standard** (the default, and the lowest level for any other change to code or scripts): features,
   bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose steps touch live
-  systems or data. Proof, then one independent review at medium effort, or low effort for a fix of a
-  few lines.
+  systems or data. Proof, then two independent reviews in parallel at medium effort, one focused on
+  correctness and one on security and the criteria. A fix of a few lines needs only one, at low effort.
 - **Deep**: the change alters how one of these behaves, not merely code that runs near it: sign-in,
   permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery, deletion or
   migration of data (runbook steps included), destroying or replacing live infrastructure, the
@@ -85,8 +85,11 @@ the same diff.
   edits, before the proof and the reviews. When the session runs above Opus, have an Opus subagent run
   it, since its own agents may run on the session's model.
 - **Quick**: no subagents, `/code-review`, or `/simplify`.
-- **Standard**: run the proof yourself, then send the evidence to one reviewer, told to run
-  `/code-review medium <PR base>...HEAD` (`low` for a fix of a few lines) as part of its review.
+- **Standard**: run the proof yourself, then send the evidence to two reviewers in parallel and triage
+  their findings together. One focuses on correctness and is told to run
+  `/code-review medium <PR base>...HEAD` as part of its review. The other reads the diff by hand for
+  security and privacy problems and for whether the criteria and evidence cover the request. For a fix
+  of a few lines, send only the first, told to run `/code-review low <PR base>...HEAD`.
 - **Deep**: run the `verifier` agent first, for the proof. Give it the same inputs, the ordinary uses to
   exercise, and the limits on live systems, and tell it the diff range replaces its own search for a base
   branch. The criteria table uses its results, not yours, except for checks that need a browser or
