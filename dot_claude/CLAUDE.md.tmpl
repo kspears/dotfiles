@@ -19,6 +19,10 @@
 - Use Haiku subagents for trivial lookups and mechanical, low-risk tasks.
 - Delegate well-specified implementation that requires moderate judgment to Sonnet subagents,
   including file edits, builds, tests, and applying established patterns across files.
+- Run research and exploration subagents on Haiku or Sonnet (the Explore agent suits code
+  searches), and start parallel subagents in one message so they run concurrently.
+- Multi-agent workflows (the Workflow tool) stay opt-in: suggest one with a rough cost when a task
+  would gain from it, and run it only when the user asks.
 
 ### Plans
 

@@ -27,9 +27,16 @@
 
 ## Delegation and Model Routing
 
-- Use subagents when work can run independently, benefits from isolated context, or forms a
-  bounded workstream. Work directly on simple, sequential, or context-heavy tasks when
-  delegation overhead would outweigh the benefit.
+- Fan out by default when work splits into independent parts, and run the parts in parallel
+  rather than one after another: finishing sooner is worth the extra tokens. Two cases come up
+  most:
+  - Research and exploration that spans several files, hosts, repositories, or logs. Send
+    parallel subagents and have each return its conclusion, not the raw material, so the root
+    context stays small.
+  - Implementation pieces that touch different files and need none of each other's results,
+    whatever the size of the task.
+- Work directly on simple or sequential tasks, on pieces that share files or depend on each
+  other's output, and on context-heavy work where a handoff would lose what matters.
 - Keep planning, architecture, ambiguous debugging, security-sensitive work, consequential
   decisions, integration, and final review with the current root model.
 - Run delegated reviews on the model the agent-specific rules name for reviews; without one, use
