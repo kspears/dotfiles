@@ -32,11 +32,14 @@
   is worth the extra tokens. Two cases come up most:
   - Research and exploration that spans several files, hosts, repositories, or logs. Send
     parallel subagents and have each return its conclusion, not the raw material, so the root
-    context stays small. Subagents gather and summarize; in debugging and security-sensitive
-    work the root model draws the diagnosis.
+    context stays small. In debugging and security-sensitive work, have them return findings
+    with the key evidence (log lines, `file:line`) instead of a diagnosis, and let the root model
+    draw it.
   - Implementation pieces that touch different files and need none of each other's results,
-    not only in large tasks. In a shared working tree, subagents edit only their own files and
-    neither commit nor run tree-wide formatters or checks; the root runs the checks and commits.
+    not only in large tasks. When implementers run in parallel in one working tree, each edits
+    only its own files and runs only tests scoped to them; none commits, installs dependencies,
+    or runs tree-wide builds, formatters, or checks. The root does those once all have finished,
+    and makes any commits the other rules allow.
 - Work directly on simple or sequential tasks, on pieces that share files or depend on each
   other's output, and on context-heavy work where a handoff would lose what matters.
 - Keep planning, architecture, ambiguous debugging, security-sensitive work, consequential

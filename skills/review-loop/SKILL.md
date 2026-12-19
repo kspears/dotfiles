@@ -134,8 +134,8 @@ round:
 2. Rerun the proof those fixes could affect. At Deep, the clean-context agent reruns it.
 3. Update the criteria table.
 4. Check the fixes; this is the next round. Reread them yourself at Quick, and at Standard when they change
-   only a few lines. Otherwise give them to one independent reviewer, with the focus of the findings
-   the fixes address (both focuses, if they span both).
+   only a few lines. Otherwise give them to one independent reviewer; at Standard, give it the focus of
+   the findings the fixes address (both focuses, if they span both).
 
 Style suggestions never need another round. When rounds keep finding problems, simplify the design instead of
 adding patches. Ask when a fix would change a criterion.
