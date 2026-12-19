@@ -27,14 +27,16 @@
 
 ## Delegation and Model Routing
 
-- Fan out by default when work splits into independent parts, and run the parts in parallel
-  rather than one after another: finishing sooner is worth the extra tokens. Two cases come up
-  most:
+- Fan out by default when work splits into independent parts that each take more than a handful
+  of tool calls, and run the parts in parallel rather than one after another: finishing sooner
+  is worth the extra tokens. Two cases come up most:
   - Research and exploration that spans several files, hosts, repositories, or logs. Send
     parallel subagents and have each return its conclusion, not the raw material, so the root
-    context stays small.
+    context stays small. Subagents gather and summarize; in debugging and security-sensitive
+    work the root model draws the diagnosis.
   - Implementation pieces that touch different files and need none of each other's results,
-    whatever the size of the task.
+    not only in large tasks. In a shared working tree, subagents edit only their own files and
+    neither commit nor run tree-wide formatters or checks; the root runs the checks and commits.
 - Work directly on simple or sequential tasks, on pieces that share files or depend on each
   other's output, and on context-heavy work where a handoff would lose what matters.
 - Keep planning, architecture, ambiguous debugging, security-sensitive work, consequential

@@ -29,8 +29,9 @@ what it did live.
   agents and no separate proof.
 - **Standard** (the default, and the lowest level for any other change to code or scripts): features,
   bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose steps touch live
-  systems or data. Proof, then two independent reviews in parallel at medium effort, one focused on
-  correctness and one on security and the criteria. A fix of a few lines needs only one, at low effort.
+  systems or data. Proof, then two independent reviews in parallel, one focused on correctness at
+  medium effort and one on security and the criteria. A fix of a few lines needs only the correctness
+  one, at low effort.
 - **Deep**: the change alters how one of these behaves, not merely code that runs near it: sign-in,
   permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery, deletion or
   migration of data (runbook steps included), destroying or replacing live infrastructure, the
@@ -133,7 +134,8 @@ round:
 2. Rerun the proof those fixes could affect. At Deep, the clean-context agent reruns it.
 3. Update the criteria table.
 4. Check the fixes; this is the next round. Reread them yourself at Quick, and at Standard when they change
-   only a few lines. Otherwise give them to one independent reviewer.
+   only a few lines. Otherwise give them to one independent reviewer, with the focus of the findings
+   the fixes address (both focuses, if they span both).
 
 Style suggestions never need another round. When rounds keep finding problems, simplify the design instead of
 adding patches. Ask when a fix would change a criterion.
