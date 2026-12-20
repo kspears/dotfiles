@@ -1,11 +1,14 @@
 ---
-description: Delegate bounded work to cost-efficient models while retaining complex reasoning in the root agent
+description: Fan independent work out to parallel, cost-efficient subagents while retaining complex reasoning in the root agent
 alwaysApply: true
 ---
 
 # Model Delegation
 
-- Use subagents when work can run independently, benefits from isolated context, or forms a bounded workstream. Work directly on simple, sequential, or context-heavy tasks when delegation overhead would outweigh the benefit.
+- Fan out by default when work splits into independent parts that each take more than a handful of tool calls, and run the parts in parallel rather than one after another: finishing sooner is worth the extra tokens. Two cases come up most:
+  - Research and exploration that spans several files, hosts, repositories, or logs. Send parallel subagents and have each return its conclusion, not the raw material, so the root context stays small. In debugging and security-sensitive work, have them return findings with the key evidence (log lines, `file:line`) instead of a diagnosis, and let the root model draw it.
+  - Implementation pieces that touch different files and need none of each other's results, not only in large tasks. When implementers run in parallel in one working tree, each edits only its own files and runs only tests scoped to them; none commits, installs dependencies, or runs tree-wide builds, formatters, or checks. The root does those once all have finished, and makes any commits the other rules allow.
+- Work directly on simple or sequential tasks, on pieces that share files or depend on each other's output, and on context-heavy work where a handoff would lose what matters.
 - Keep planning, architecture, ambiguous debugging, security-sensitive work, consequential decisions, integration, and final review with the current root model.
 - When Cursor exposes model selection for a delegated or background agent, prefer `Auto` or an available lower-cost non-thinking model for well-specified, reversible work.
 - Good lower-cost candidates include implementation from an approved plan, routine tests, repetitive edits, repository searches, formatting, and documentation updates.
