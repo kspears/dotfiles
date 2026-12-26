@@ -21,8 +21,12 @@ SAMPLE = {
     "enabledPlugins": {"example@market": True},
     "hooks": {"PreToolUse": [{"matcher": "Stale", "hooks": []}]},
     "env": {"EXAMPLE": "1", "CLAUDE_CODE_SUBAGENT_MODEL": "fable"},
-    "autoMode": {"environment": ["set on the machine at runtime"]},
+    "autoMode": {"environment": ["set on the machine at runtime"], "hard_deny": ["kept"]},
 }
+AUTO_LISTS = ("environment", "allow", "soft_deny")
+# A narrow allow rule resolves before the auto-mode classifier, so none may cover these.
+GATED = ("gh pr merge 1 --squash", "gh repo delete x", "gh repo edit x --visibility public",
+         "gh release create v1")
 SUBAGENT_MODEL = "opus"
 
 
@@ -61,16 +65,28 @@ def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
         if out["permissions"].get("defaultMode") != "auto":
             sys.exit(f"permissions.defaultMode should be auto for {name} input")
         auto = out.get("autoMode")
-        if not isinstance(auto, dict) or not {"environment", "allow", "soft_deny"} <= set(auto):
-            sys.exit(f"autoMode should set environment, allow and soft_deny for {name} input")
-        for key, entries in auto.items():
+        if not isinstance(auto, dict):
+            sys.exit(f"autoMode should be an object for {name} input")
+        for key in AUTO_LISTS:
+            entries = auto.get(key)
+            if not isinstance(entries, list):
+                sys.exit(f"autoMode.{key} should be a list for {name} input")
             # A list without "$defaults" replaces the built-in rules it holds.
             if "$defaults" not in entries:
                 sys.exit(f"autoMode.{key} drops the built-in rules: add \"$defaults\"")
             if not all(isinstance(e, str) and e.strip() for e in entries):
                 sys.exit(f"autoMode.{key} should hold only non-empty strings")
-    if merged["autoMode"] == SAMPLE["autoMode"]:
+        for rule in out["permissions"]["allow"]:
+            if not rule.startswith("Bash("):
+                continue
+            prefix = rule[len("Bash("):-1].removesuffix("*")
+            for cmd in GATED:
+                if cmd.startswith(prefix):
+                    sys.exit(f"{rule} approves `{cmd}` before the classifier sees it")
+    if merged["autoMode"]["environment"] == SAMPLE["autoMode"]["environment"]:
         sys.exit("managed key 'autoMode' was not enforced over the existing value")
+    if merged["autoMode"].get("hard_deny") != SAMPLE["autoMode"]["hard_deny"]:
+        sys.exit("autoMode.hard_deny set on the machine was not preserved")
 
 
 def main() -> None:

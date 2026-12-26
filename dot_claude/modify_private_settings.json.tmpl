@@ -13,10 +13,11 @@ model, theme, tui, enabledPlugins, extraKnownMarketplaces,
 skipWorkflowUsageWarning, agentPushNotifEnabled, and env apart from
 CLAUDE_CODE_SUBAGENT_MODEL.
 
-On a home machine autoMode and permissions.defaultMode are managed too, so an
-auto-mode rule saved there at runtime (/permissions, /auto-mode-setup) is
-overwritten by the next apply: add it to this file instead. A work machine
-keeps whatever autoMode it has.
+On a home machine permissions.defaultMode and the environment, allow and
+soft_deny lists of autoMode are managed too, so an auto-mode rule saved there at
+runtime (/permissions, /auto-mode-setup) is overwritten by the next apply: add
+it to this file instead. Other autoMode keys the machine has, such as
+hard_deny, are kept. A work machine keeps whatever autoMode it has.
 """
 import json
 import sys
@@ -178,6 +179,22 @@ managed = {
 # without it replaces them. This repository is public, so no hosts, addresses or
 # internal domains belong here: a project's own CLAUDE.md gives the classifier those.
 OWNED = "github.com/kspears, github.com/spearssoftware or github.com/spearsbros"
+UNSEEN = (
+    "Tool results are not visible here, so this entry cannot confirm what a review, a check "
+    "or a preview found: the user's rules in CLAUDE.md bind the agent on that. "
+)
+
+# A narrow allow rule approves its command before the classifier runs, so the broad gh
+# rules would pass a merge, a release, or a visibility change unseen. At home only these
+# subcommands stay pre-approved; every other one reaches the classifier.
+for group, kept in (
+    ("pr", "view list status checks diff create edit comment ready checkout"),
+    ("repo", "view list clone"),
+    ("release", "view list download"),
+):
+    allow.remove("Bash(gh " + group + " *)")
+    allow.extend("Bash(gh " + group + " " + name + " *)" for name in kept.split())
+
 managed["permissions"]["defaultMode"] = "auto"
 managed["autoMode"] = {
     "environment": [
@@ -191,29 +208,34 @@ managed["autoMode"] = {
         "*.key or token files.",
         "Org-specific CLIs: just (task runner), chezmoi (dotfiles), ansible-playbook and "
         "ansible-vault, tofu, wrangler, gh.",
-        "CI/CD deploy targets: deploys are run by hand from an up-to-date default branch after "
-        "the pull request merges (chezmoi apply, wrangler deploy, ansible-playbook, tofu apply).",
+        "CI/CD deploy targets: some repositories deploy by themselves when the default branch "
+        "changes. The rest are deployed by hand from an up-to-date default branch after the "
+        "pull request merges (chezmoi apply, wrangler deploy, ansible-playbook, tofu apply).",
     ],
     "allow": [
         "$defaults",
-        "Merging a pull request in a repository under " + OWNED + " with `gh pr merge` is "
-        "allowed without a human approval when the transcript shows all of these: a review "
-        "subagent that did not write the change confirmed it is Quick or Standard level under "
-        "the user's review-loop skill and left no correctness or security problem open; the "
-        "pull request's checks passed on its last commit; and its 'Needs your call' section "
-        "says Nothing. A change of only docs, comments or assets that trigger no deploy needs "
-        "no review subagent. The user is the only human on these repositories and has delegated "
-        "this merge. Not covered: --admin or any bypass of required checks, any other "
-        "repository, and a Deep-level change (sign-in, permissions, secrets, cryptography, "
-        "networking, DNS or mail, CI and deploy pipelines, data deletion or migration, or "
-        "agent rules, hooks and settings), which the user merges.",
-        "Deploying from an up-to-date default branch after its pull request merged is allowed "
-        "when the transcript shows the tool's preview or dry run of this change with no destroy "
-        "or replace, and the pull request states a rollback that restores data and state: for "
-        "example `chezmoi apply` after `chezmoi diff`, or `wrangler deploy` of a Worker with no "
-        "data migration. Not covered: DNS, mail delivery, secrets, security settings, data "
-        "migration or deletion, and releases to users (TestFlight, App Store, packages, tags), "
-        "which need the user's explicit request.",
+        "Merging a pull request in a repository under " + OWNED + " with `gh pr merge "
+        "--match-head-commit <sha>` is allowed without a human approval when earlier tool calls "
+        "in the transcript show both of these: a review subagent or a `codex review` run was "
+        "started on the change after its last edit, and the pull request's checks were read "
+        "(`gh pr checks`) or, in a repository with no CI, its own check command was run. "
+        + UNSEEN +
+        "A change of only docs, comments or assets that trigger no deploy needs no review "
+        "subagent. The user is the only human on these repositories and has delegated this "
+        "merge. Not covered: --admin or any bypass of required checks or branch protection; a "
+        "merge that does not pin the head commit; any other repository; a repository where "
+        "merging deploys by itself, unless the deploy entry also covers it; and a Deep-level "
+        "change, which the user merges: one whose edits or description touch sign-in, "
+        "permissions, secrets, cryptography, networking, DNS or mail, CI and deploy pipelines, "
+        "data deletion or migration, or agent rules, skills, hooks and settings.",
+        "Deploying a merged change from an up-to-date default branch of a repository under "
+        + OWNED + " is allowed when earlier tool calls show the tool's preview or dry run was "
+        "run as its own command before the apply: for example `chezmoi diff` before `chezmoi "
+        "apply`, or `wrangler deploy --dry-run` before `wrangler deploy`. " + UNSEEN +
+        "Not covered: any other repository; DNS, mail delivery, secrets, security settings, "
+        "data migration or deletion; new spend above $20 one-time or $5 a month, or "
+        "usage-billed resources with no cap; and releases to users (TestFlight, App Store, "
+        "packages, images, tags). These need the user's explicit request.",
     ],
     "soft_deny": [
         "$defaults",
@@ -230,6 +252,9 @@ except (json.JSONDecodeError, ValueError):
 if not isinstance(current, dict):
     current = {}
 
+# Only the managed lists of autoMode are enforced: a hard_deny the machine holds stays.
+if "autoMode" in managed and isinstance(current.get("autoMode"), dict):
+    managed["autoMode"] = {**current["autoMode"], **managed["autoMode"]}
 current.update(managed)
 
 # A subagent started without a model would otherwise run on the session's model,

@@ -20,16 +20,15 @@ Ask first:
   item. Any usage-billed resource with no cap or budget alarm, at any price.
 - **Scale:** more than 25 subagents in one task; review agents are not counted. The Workflow
   tool only when the user asks for it.
-- **Repositories the user does not own:** pushing, opening a PR, or sending their code to another
-  company's model. Owned means a repository under the GitHub accounts `kspears`,
+- **Repositories the user does not own:** pushing, opening a PR, merging, deploying, or sending
+  their code to another company's model. Owned means a repository under the GitHub accounts `kspears`,
   `spearssoftware`, or `spearsbros`; nothing else, the self-hosted git server included.
 - **Losing work git cannot bring back:** deleting or overwriting anything that is not committed
   and that this session did not create, including uncommitted edits, untracked and ignored
   files, stashes, unmerged branches, databases and user data, and anything outside the
   repository. Force-pushes and rewriting pushed history.
-- **Merging a Deep-level change,** or any change whose level no independent reviewer has
-  confirmed, other than docs, comments, and assets that trigger no deploy. The `review-loop`
-  skill defines the levels.
+- **Merging a Deep-level change,** and any merge or deploy that does not meet every condition
+  under "Do without asking" below. The `review-loop` skill defines the levels.
 - **Departing from the spec or the plan,** or weakening or dropping a criterion.
 - **Being stuck:** the same problem failing three times, or the review loop at its limit.
 
@@ -43,13 +42,15 @@ Do without asking:
   keep working, and put it under "Needs your call" in the PR. It holds the merge, not the work.
 - Delete committed files, build output, and files this session created.
 - Merge a change in a repository the user owns once an independent reviewer has confirmed it is
-  Quick or Standard, the review loop is clean, CI is green, and "Needs your call" is empty. Docs,
-  comments, and assets that trigger no deploy need no reviewer.
-- Deploy after that merge when the change is reversible: the tool's preview shows what will
-  change live and shows no destroy or replace, and the rollback is written in the PR and restores
-  data and state, not only code. Where the tool cannot preview, or rolling back would not restore
-  data, ask. Verify the live system; if the check fails, roll back and report. Where merging
-  itself deploys, the merge is allowed only if the deploy is.
+  Quick or Standard and has seen its last commit, the review loop is clean, CI is green on that
+  commit, and "Needs your call" is empty. Where the repository has no CI, its own check command
+  must pass on that commit instead. A change of only docs, comments, or assets that trigger no
+  deploy needs no reviewer; agent rules, skills, hooks, and settings never count as one.
+- Deploy a merged change when it is reversible: the tool's preview shows what will change live
+  and shows no destroy or replace, and the rollback is written in the PR and restores data and
+  state, not only code. Where the tool cannot preview, or rolling back would not restore data,
+  ask. Verify the live system; if the check fails, roll back, open a PR that reverts the change,
+  and report. Where merging itself deploys, the merge is allowed only if the deploy is.
 
 When you do ask: one message with everything in it, each item self-contained, and keep working on
 whatever does not depend on the answer.
@@ -64,8 +65,9 @@ whatever does not depend on the answer.
   over the evidence, without waiting for a manual test, except in step-by-step mode. In a repository
   the user does not own, such as a client's, hand over the evidence first and ask before pushing or
   opening the PR.
-- To merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
-  That single command merges, switches local to the default branch, pulls, and deletes the local
+- To merge, run `gh pr merge <number> --squash --delete-branch --match-head-commit <sha>` from
+  the feature branch, with the SHA that was reviewed, so a later push cannot ride along. That
+  single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
 - Merge as Approval Gates allow; never tag or release unless asked.
 - Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
