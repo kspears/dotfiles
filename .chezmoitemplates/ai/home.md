@@ -28,7 +28,8 @@ Ask first:
   files, stashes, unmerged branches, databases and user data, and anything outside the
   repository. Force-pushes and rewriting pushed history.
 - **Merging a Deep-level change,** or any change whose level no independent reviewer has
-  confirmed. The `review-loop` skill defines the levels.
+  confirmed, other than docs, comments, and assets that trigger no deploy. The `review-loop`
+  skill defines the levels.
 - **Departing from the spec or the plan,** or weakening or dropping a criterion.
 - **Being stuck:** the same problem failing three times, or the review loop at its limit.
 

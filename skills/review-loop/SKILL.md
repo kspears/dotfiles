@@ -184,7 +184,7 @@ that held it.
 - No correctness, security, or criteria problem is open, and the commits on the PR are the ones that were
   proved and reviewed.
 - CI is green on the PR's last commit.
-- `## Needs your call` reads `Nothing.`
+- `## Needs your call` holds no escalation: it reads `Nothing. Safe to review at skim depth.`
 
 Then run `gh pr merge <number> --squash --delete-branch`. If the merge itself deploys, the deploy must be
 allowed too.
