@@ -6,9 +6,10 @@ when the file does not exist yet) and writes stdout back. This checks that an
 empty, a garbage, and a populated input all produce a JSON object, that runtime
 keys survive the merge, that env sets the default subagent model and keeps its
 other keys, and that every command the settings point at exists in
-the rendered destination next to the script.
+the rendered destination next to the script. A home profile must set the auto-mode
+keys with the built-in rules kept; a work profile must set neither and keep its own.
 
-Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination>
+Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination> <profile>
 """
 import json
 import os
@@ -20,6 +21,7 @@ SAMPLE = {
     "enabledPlugins": {"example@market": True},
     "hooks": {"PreToolUse": [{"matcher": "Stale", "hooks": []}]},
     "env": {"EXAMPLE": "1", "CLAUDE_CODE_SUBAGENT_MODEL": "fable"},
+    "autoMode": {"environment": ["set on the machine at runtime"]},
 }
 SUBAGENT_MODEL = "opus"
 
@@ -47,13 +49,37 @@ def commands(settings: dict):
                 yield hook["command"]
 
 
+def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
+    """Home manages autoMode and the default mode; work leaves both to the machine."""
+    if profile == "work":
+        if "autoMode" in empty or "defaultMode" in empty["permissions"]:
+            sys.exit("the work profile should not set autoMode or permissions.defaultMode")
+        if merged.get("autoMode") != SAMPLE["autoMode"]:
+            sys.exit(f"the work profile should keep its own autoMode: {merged.get('autoMode')!r}")
+        return
+    for name, out in (("empty", empty), ("populated", merged)):
+        if out["permissions"].get("defaultMode") != "auto":
+            sys.exit(f"permissions.defaultMode should be auto for {name} input")
+        auto = out.get("autoMode")
+        if not isinstance(auto, dict) or not {"environment", "allow", "soft_deny"} <= set(auto):
+            sys.exit(f"autoMode should set environment, allow and soft_deny for {name} input")
+        for key, entries in auto.items():
+            # A list without "$defaults" replaces the built-in rules it holds.
+            if "$defaults" not in entries:
+                sys.exit(f"autoMode.{key} drops the built-in rules: add \"$defaults\"")
+            if not all(isinstance(e, str) and e.strip() for e in entries):
+                sys.exit(f"autoMode.{key} should hold only non-empty strings")
+    if merged["autoMode"] == SAMPLE["autoMode"]:
+        sys.exit("managed key 'autoMode' was not enforced over the existing value")
+
+
 def main() -> None:
-    script, dest = sys.argv[1], sys.argv[2]
+    script, dest, profile = sys.argv[1], sys.argv[2], sys.argv[3]
 
     for stdin in ("", "not json", "[]"):
-        out = run(script, stdin)
+        empty = run(script, stdin)
         for key in ("permissions", "hooks", "statusLine"):
-            if key not in out:
+            if key not in empty:
                 sys.exit(f"managed key {key!r} missing for input {stdin!r}")
 
     merged = run(script, json.dumps(SAMPLE))
@@ -78,6 +104,8 @@ def main() -> None:
     # A deny rule also blocks Edit and `cat`, so a wildcard would lock out templates.
     if "Read(//**/.env.*)" in deny:
         sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
+
+    check_auto_mode(profile, empty, merged)
 
     for cmd in commands(merged):
         exe = cmd.split()[0]

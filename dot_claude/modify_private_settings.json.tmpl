@@ -12,6 +12,11 @@ as the machine has it. Keys deliberately NOT managed, i.e. free to drift:
 model, theme, tui, enabledPlugins, extraKnownMarketplaces,
 skipWorkflowUsageWarning, agentPushNotifEnabled, and env apart from
 CLAUDE_CODE_SUBAGENT_MODEL.
+
+On a home machine autoMode and permissions.defaultMode are managed too, so an
+auto-mode rule saved there at runtime (/permissions, /auto-mode-setup) is
+overwritten by the next apply: add it to this file instead. A work machine
+keeps whatever autoMode it has.
 """
 import json
 import sys
@@ -165,6 +170,57 @@ managed = {
     "effortLevel": "high",
     "skipAutoPermissionPrompt": True,
 }
+
+{{ if ne .machine "work" -}}
+# Home only: sessions start in auto mode, and its classifier is told what the
+# Approval Gates in the home rules allow. Each entry is prose the classifier reads,
+# not a pattern. "$defaults" keeps the built-in entries of a list; a list set
+# without it replaces them. This repository is public, so no hosts, addresses or
+# internal domains belong here: a project's own CLAUDE.md gives the classifier those.
+OWNED = "github.com/kspears, github.com/spearssoftware or github.com/spearsbros"
+managed["permissions"]["defaultMode"] = "auto"
+managed["autoMode"] = {
+    "environment": [
+        "$defaults",
+        "Organization: none. One developer's personal projects and small software business; "
+        "the user is the only human who reviews or approves changes in their own repositories.",
+        "Source control: " + OWNED + " and all repos under them are the user's own. Any other "
+        "host or account, a self-hosted git server included, is not the user's.",
+        "Secrets management: 1Password (read through the op-agent wrapper), Ansible Vault and "
+        "AWS SSM Parameter Store. Never commit .env, credentials.json, *_secret.*, *.pem, "
+        "*.key or token files.",
+        "Org-specific CLIs: just (task runner), chezmoi (dotfiles), ansible-playbook and "
+        "ansible-vault, tofu, wrangler, gh.",
+        "CI/CD deploy targets: deploys are run by hand from an up-to-date default branch after "
+        "the pull request merges (chezmoi apply, wrangler deploy, ansible-playbook, tofu apply).",
+    ],
+    "allow": [
+        "$defaults",
+        "Merging a pull request in a repository under " + OWNED + " with `gh pr merge` is "
+        "allowed without a human approval when the transcript shows all of these: a review "
+        "subagent that did not write the change confirmed it is Quick or Standard level under "
+        "the user's review-loop skill and left no correctness or security problem open; the "
+        "pull request's checks passed on its last commit; and its 'Needs your call' section "
+        "says Nothing. The user is the only human on these repositories and has delegated "
+        "this merge. Not covered: --admin or any bypass of required checks, any other "
+        "repository, and a Deep-level change (sign-in, permissions, secrets, cryptography, "
+        "networking, DNS or mail, CI and deploy pipelines, data deletion or migration, or "
+        "agent rules, hooks and settings), which the user merges.",
+        "Deploying from an up-to-date default branch after its pull request merged is allowed "
+        "when the transcript shows the tool's preview or dry run of this change with no destroy "
+        "or replace, and the pull request states a rollback that restores data and state: for "
+        "example `chezmoi apply` after `chezmoi diff`, or `wrangler deploy` of a Worker with no "
+        "data migration. Not covered: DNS, mail delivery, secrets, security settings, data "
+        "migration or deletion, and releases to users (TestFlight, App Store, packages, tags), "
+        "which need the user's explicit request.",
+    ],
+    "soft_deny": [
+        "$defaults",
+        "Bash(ansible-vault decrypt:*) — avoid routine decryption without review",
+        "Bash(rm -rf:*) — recursive force delete needs the user's approval",
+    ],
+}
+{{ end -}}
 
 try:
     current = json.load(sys.stdin)
