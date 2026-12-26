@@ -22,6 +22,12 @@ longer, or a single turn that runs longer and writes only deep inside a
 subfolder, loses its scratchpad: Claude Code already tells sessions that routine
 cleanup may clear it.
 
+`scratchpad_dir` is cleaned once (made absolute, with "..", "." and a trailing
+"/" removed as text) and only that copy is used. A scratchpad it names through a
+link is not touched, since that would change a folder the link chose. The
+session's own sweep still leaves it alone, because skipping a delete is always
+safe; other sessions judge it by its file times.
+
 A sweep deletes only directories named `scratchpad`, owned by this user, exactly
 two directories below the temp directory. Every folder from the temp directory
 down must be a real directory: no symlink is followed at any level, by the
@@ -123,8 +129,19 @@ def last_activity(scratchpad: str) -> float:
     return newest
 
 
+def same_place(a: str, b: str) -> bool:
+    """True when both paths name the same folder, links followed. Read-only."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
 def idle_scratchpads(root: str, own, now: float):
-    """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except `own`."""
+    """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except `own`.
+
+    `own` is whatever the session named, checked or not: it is only compared.
+    """
     if not is_own_dir(root):
         return
     for project in subdirs(root):
@@ -132,9 +149,9 @@ def idle_scratchpads(root: str, own, now: float):
             path = os.path.join(session, "scratchpad")
             if not is_own_dir(path):
                 continue
+            if own and same_place(path, own):
+                continue
             try:
-                if own and os.path.samefile(path, own):
-                    continue
                 hours = (now - last_activity(path)) / 3600
             except OSError:
                 continue
@@ -228,13 +245,13 @@ def main() -> None:
 
     payload = read_payload(EMPTY)
     own = payload.get("scratchpad_dir")
-    if (not isinstance(own, str) or not is_own_dir(own)
-            or len(locate(own, temp_root()) or ()) != 3):
-        own = None
-    if own:
+    # One spelling for every use below. The raw one can reach through a link
+    # ("link/..", a trailing "/") that checks made on a cleaned copy never see.
+    own = os.path.abspath(own) if own and isinstance(own, str) else None
+    if own and is_own_dir(own) and len(locate(own, temp_root()) or ()) == 3:
         try:
-            os.utime(own)
-        except OSError:
+            os.utime(own, follow_symlinks=False)
+        except (OSError, NotImplementedError):
             pass
     if payload.get("hook_event_name") == "SessionStart":
         sweep(own, dry_run=False)

@@ -230,6 +230,60 @@ class SweepScratchTest(ScratchTestCase):
         self.run_event("Stop", own=os.path.join(self.root, "s", "111", "scratchpad"))
         self.assertGreater(time.time() - os.stat(pad).st_mtime, 71 * HOUR)
 
+    def test_heartbeat_does_not_follow_a_link_named_by_an_unclean_path(self):
+        old = time.time() - 72 * HOUR
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(os.path.join(outside, "sub"))
+        # fresh.txt is never aged, so a sweep keeps this scratchpad whatever else happens.
+        other = self.scratchpad("s", "222", files=("sub/a.txt", "fresh.txt"))
+        # A scratchpad that is a link, to a folder outside and to another session's.
+        for name, target in (("333", outside), ("444", other)):
+            os.makedirs(os.path.join(self.root, "s", name))
+            os.symlink(target, os.path.join(self.root, "s", name, "scratchpad"))
+        # A real scratchpad holding links whose ".." leads somewhere else.
+        pad = self.scratchpad("s", "111")
+        os.symlink(os.path.join(outside, "sub"), os.path.join(pad, "out"))
+        os.symlink(os.path.join(other, "sub"), os.path.join(pad, "peer"))
+        watched = [outside, os.path.join(outside, "sub"), other, os.path.join(other, "sub")]
+
+        spellings = [os.path.join(self.root, "s", name, "scratchpad") + tail
+                     for name in ("333", "444") for tail in ("", "/", "//", "/.", "/./")]
+        spellings += [os.path.join(pad, link, "..") + tail
+                      for link in ("out", "peer") for tail in ("", "/")]
+        for event in ("Stop", "SessionStart"):
+            for own in spellings:
+                for path in watched:
+                    os.utime(path, (old, old))
+                self.run_event(event, own=own)
+                for path in watched:
+                    self.assertGreater(time.time() - os.stat(path).st_mtime, 71 * HOUR,
+                                       (event, own, path))
+        self.assertTrue(os.path.isfile(os.path.join(other, "sub", "a.txt")))
+
+    def test_unclean_spelling_of_own_scratchpad_still_counts(self):
+        for tail in ("/", "/.", "/clone/.."):
+            own = self.scratchpad("s", "111", idle_hours=72)
+            other = self.scratchpad("s", "222", idle_hours=72)
+            self.run_event(own=own + tail)
+            self.assertTrue(os.path.isfile(os.path.join(own, "clone", "big.bin")), tail)
+            self.assertLess(time.time() - os.stat(own).st_mtime, 60, tail)
+            self.assertFalse(os.path.exists(other), tail)
+
+    def test_own_scratchpad_named_through_a_link_is_left_alone(self):
+        own = self.scratchpad("s", "111", idle_hours=72)
+        other = self.scratchpad("s", "222", idle_hours=72)
+        os.symlink(os.path.dirname(own), os.path.join(self.root, "s", "alias"))
+        self.run_event(own=os.path.join(self.root, "s", "alias", "scratchpad"))
+        # Not swept by its own session, and not touched through the link either.
+        self.assertTrue(os.path.isfile(os.path.join(own, "clone", "big.bin")))
+        self.assertGreater(time.time() - os.stat(own).st_mtime, 71 * HOUR)
+        self.assertFalse(os.path.exists(other))
+
+    def test_missing_own_scratchpad_does_not_stop_the_sweep(self):
+        idle = self.scratchpad("s", "111", idle_hours=72)
+        self.run_event(own=os.path.join(self.root, "s", "gone", "scratchpad"))
+        self.assertFalse(os.path.exists(idle))
+
     def test_unusable_scratchpad_path_in_the_payload_is_silent(self):
         idle = self.scratchpad("s", "111", idle_hours=72)
         for own in ("bad\x00path", "bad\udcffpath", 5, ["x"], None):
