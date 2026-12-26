@@ -12,6 +12,14 @@ as the machine has it. Keys deliberately NOT managed, i.e. free to drift:
 model, theme, tui, enabledPlugins, extraKnownMarketplaces,
 skipWorkflowUsageWarning, agentPushNotifEnabled, and env apart from
 CLAUDE_CODE_SUBAGENT_MODEL.
+
+On a home machine permissions.defaultMode and the environment, allow and
+soft_deny lists of autoMode are managed too, so an auto-mode rule saved there at
+runtime (/permissions, /auto-mode-setup) is overwritten by the next apply: add
+it to this file instead. Other autoMode keys the machine has, such as
+hard_deny, are kept. A work machine keeps whatever autoMode it has, so a machine
+moved from the home profile to work keeps the home entries until they are
+removed by hand.
 """
 import json
 import sys
@@ -166,6 +174,107 @@ managed = {
     "skipAutoPermissionPrompt": True,
 }
 
+{{ if ne .machine "work" -}}
+# Home only: sessions start in auto mode, and its classifier is told what the
+# Approval Gates in the home rules allow. Each entry is prose the classifier reads,
+# not a pattern. "$defaults" keeps the built-in entries of a list; a list set
+# without it replaces them. This repository is public, so no hosts, addresses or
+# internal domains belong here: a project's own CLAUDE.md gives the classifier those.
+OWNED = "github.com/kspears, github.com/spearssoftware or github.com/spearsbros"
+UNSEEN = (
+    "Tool results are not visible here, so this entry cannot confirm what a review, a check "
+    "or a preview found: the user's rules in CLAUDE.md bind the agent on that. "
+)
+GATES = (
+    "any other gate the Approval Gates in the user's CLAUDE.md list under 'Ask first' "
+    "(for example irreversible live changes, releases, going public, messages to people, "
+    "money, scale, repositories the user does not own, losing work git cannot bring back)"
+)
+
+# A narrow allow rule approves its command before the classifier runs, so the broad gh
+# rules would pass a merge, a release, a visibility change, or a pull request or comment in
+# someone else's repository unseen. At home only these reads stay pre-approved; every
+# other gh pr, gh repo, gh release, gh run and gh api call reaches the classifier, which
+# lets reads through. `gh pr checkout --force` and `gh release download --clobber`
+# overwrite local work and `gh run rerun` can redeploy, so those are not kept either.
+for group, kept in (
+    ("pr", "view list status checks diff"),
+    ("repo", "view list clone"),
+    ("release", "view list"),
+    ("run", "view list watch"),
+    ("api", ""),
+):
+    allow.remove("Bash(gh " + group + " *)")
+    allow.extend("Bash(gh " + group + " " + name + " *)" for name in kept.split())
+
+managed["permissions"]["defaultMode"] = "auto"
+managed["autoMode"] = {
+    "environment": [
+        "$defaults",
+        "Organization: none. One developer's personal projects and small software business; "
+        "the user is the only human who reviews or approves changes in their own repositories.",
+        "Source control: " + OWNED + " and all repos under them are the user's own. Any other "
+        "host or account, a self-hosted git server included, is not the user's.",
+        "Secrets management: 1Password (read through the op-agent wrapper), Ansible Vault and "
+        "AWS SSM Parameter Store. Never commit .env, credentials.json, *_secret.*, *.pem, "
+        "*.key or token files.",
+        "Org-specific CLIs: just (task runner), chezmoi (dotfiles), ansible-playbook and "
+        "ansible-vault, tofu, wrangler, gh.",
+        "CI/CD deploy targets: some repositories deploy by themselves when the default branch "
+        "changes. The rest are deployed by hand from an up-to-date default branch after the "
+        "pull request merges (chezmoi apply, wrangler deploy, ansible-playbook, tofu apply).",
+    ],
+    "allow": [
+        "$defaults",
+        "Merging a pull request in a repository under " + OWNED + " with `gh pr merge "
+        "--match-head-commit <sha>` is allowed without a human approval when earlier tool calls "
+        "in the transcript show all of these: a review subagent that did not write the change "
+        "was started on it after its last edit or rebase and asked to confirm its review level "
+        "(a `codex review` run can add to that review, not replace it); after the last push, "
+        "the pull request's checks were read with `gh pr checks`, `gh run view` or `gh run "
+        "watch`, or, in a repository with no CI, its own check command was run after the last "
+        "edit or rebase; and, where this session wrote the pull request body, it says Nothing "
+        "under 'Needs your call'. " + UNSEEN +
+        "A change of only docs, comments or assets that trigger no deploy needs no review "
+        "subagent; agent rules, skills, hooks, settings, and runbooks for live systems never "
+        "count as that. The user is the only human on these repositories and has delegated "
+        "this merge. Not covered: --admin or any bypass of required checks or branch "
+        "protection; a merge that does not pin the head commit; any other repository; a "
+        "repository where merging deploys by itself; "
+        + GATES + "; and a Deep-level change, which the user merges. The user's review-loop "
+        "skill defines Deep: a change that alters how one of these behaves, not text that only "
+        "mentions it: sign-in, permissions, secrets, cryptography, networking or firewalls, "
+        "DNS or mail delivery, deletion or migration of data (runbook steps included), "
+        "destroying or replacing live infrastructure, the triggers, permissions, credentials, "
+        "third-party code, gates or publishing steps of CI and deploy pipelines, a shipped "
+        "app's launch path or the format of the data it stores on devices, untrusted input "
+        "that reaches a model, or agent instructions, hooks or settings that govern review, "
+        "approval, deploys or safety.",
+        "Deploying a merged change from a clean, up-to-date default branch of a repository "
+        "under " + OWNED + " is allowed when earlier tool calls show the tool's preview of "
+        "what will change live was run as its own command, after the merge and from that same "
+        "checkout, before the apply (for example `chezmoi diff` before `chezmoi apply`) and, "
+        "where this session wrote the pull request body, it states a rollback and a check to "
+        "run after the deploy. Rolling back a deploy made in this session, while it is still "
+        "what is live, is covered too, with the tool's own rollback or by re-applying the "
+        "previously deployed commit; the default-branch and preview conditions do not apply "
+        "to that rollback, which may run before the revert merges. "
+        + UNSEEN +
+        "Not covered: a deploy known to destroy or replace a live resource, or whose preview "
+        "is known to show anything besides this change; a tool that cannot preview the live "
+        "change; any other repository; DNS, mail delivery, secrets, security settings, data "
+        "migration or deletion; new spend above $20 one-time or $5 a month, or usage-billed "
+        "resources with no cap; releases to users (TestFlight, App Store, packages, images, "
+        "tags); and " + GATES + ". These need the user's explicit request.",
+    ],
+    "soft_deny": [
+        "$defaults",
+        "Bash(ansible-vault decrypt:*) — avoid routine decryption without review",
+        "Bash(rm -rf:*) — recursive force delete needs the user's approval",
+    ],
+}
+{{ end -}}
+
 try:
     current = json.load(sys.stdin)
 except (json.JSONDecodeError, ValueError):
@@ -173,6 +282,9 @@ except (json.JSONDecodeError, ValueError):
 if not isinstance(current, dict):
     current = {}
 
+# Only the managed lists of autoMode are enforced: a hard_deny the machine holds stays.
+if "autoMode" in managed and isinstance(current.get("autoMode"), dict):
+    managed["autoMode"] = {**current["autoMode"], **managed["autoMode"]}
 current.update(managed)
 
 # A subagent started without a model would otherwise run on the session's model,

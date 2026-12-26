@@ -6,12 +6,14 @@ when the file does not exist yet) and writes stdout back. This checks that an
 empty, a garbage, and a populated input all produce a JSON object, that runtime
 keys survive the merge, that env sets the default subagent model and keeps its
 other keys, and that every command the settings point at exists in
-the rendered destination next to the script.
+the rendered destination next to the script. A home profile must set the auto-mode
+keys with the built-in rules kept; a work profile must set neither and keep its own.
 
-Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination>
+Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination> <profile>
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -20,7 +22,19 @@ SAMPLE = {
     "enabledPlugins": {"example@market": True},
     "hooks": {"PreToolUse": [{"matcher": "Stale", "hooks": []}]},
     "env": {"EXAMPLE": "1", "CLAUDE_CODE_SUBAGENT_MODEL": "fable"},
+    "autoMode": {"environment": ["set on the machine at runtime"], "hard_deny": ["kept"]},
 }
+AUTO_LISTS = ("environment", "allow", "soft_deny")
+# A narrow allow rule resolves before the auto-mode classifier, so none may cover these.
+GATED = ("gh pr merge 1 --squash", "gh repo delete x", "gh repo edit x --visibility public",
+         "gh repo create x --public", "gh release create v1",
+         "gh pr merge --squash --delete-branch 1", "gh repo archive x",
+         "gh release upload v1 app.zip", "gh release delete v1", "gh repo rename x y",
+         "gh pr merge --admin 1", "gh pr create --repo o/r --fill", "gh pr comment 5 --body x",
+         "gh api -X PUT repos/o/r/pulls/1/merge", "gh api --method DELETE repos/o/r",
+         "gh api repos/o/r/pulls/1/merge -X PUT", "gh api graphql -f query=mutation",
+         "gh pr checkout 5 --force", "gh release download v1 --clobber",
+         "gh run rerun 1", "gh run delete 1")
 SUBAGENT_MODEL = "opus"
 
 
@@ -47,13 +61,60 @@ def commands(settings: dict):
                 yield hook["command"]
 
 
+def covers(rule: str, cmd: str) -> bool:
+    """Whether a Bash permission rule matches the command, read as Claude Code reads it."""
+    if rule == "Bash":
+        return True
+    if not (rule.startswith("Bash(") and rule.endswith(")")):
+        return False
+    pattern = rule[len("Bash("):-1]
+    if pattern.endswith(":*"):  # the older spelling of a trailing wildcard
+        pattern = pattern[:-2] + " *"
+    regex = ".*".join(re.escape(part) for part in pattern.split("*"))
+    bare = pattern.endswith(" *") and cmd == pattern[:-2]
+    return bare or re.fullmatch(regex, cmd) is not None
+
+
+def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
+    """Home manages autoMode and the default mode; work leaves both to the machine."""
+    if profile == "work":
+        if "autoMode" in empty or "defaultMode" in empty["permissions"]:
+            sys.exit("the work profile should not set autoMode or permissions.defaultMode")
+        if merged.get("autoMode") != SAMPLE["autoMode"]:
+            sys.exit(f"the work profile should keep its own autoMode: {merged.get('autoMode')!r}")
+        return
+    for name, out in (("empty", empty), ("populated", merged)):
+        if out["permissions"].get("defaultMode") != "auto":
+            sys.exit(f"permissions.defaultMode should be auto for {name} input")
+        auto = out.get("autoMode")
+        if not isinstance(auto, dict):
+            sys.exit(f"autoMode should be an object for {name} input")
+        for key in AUTO_LISTS:
+            entries = auto.get(key)
+            if not isinstance(entries, list):
+                sys.exit(f"autoMode.{key} should be a list for {name} input")
+            # A list without "$defaults" replaces the built-in rules it holds.
+            if "$defaults" not in entries:
+                sys.exit(f"autoMode.{key} drops the built-in rules: add \"$defaults\"")
+            if not all(isinstance(e, str) and e.strip() for e in entries):
+                sys.exit(f"autoMode.{key} should hold only non-empty strings")
+        for rule in out["permissions"]["allow"]:
+            for cmd in GATED:
+                if covers(rule, cmd):
+                    sys.exit(f"{rule} approves `{cmd}` before the classifier sees it")
+    if merged["autoMode"]["environment"] == SAMPLE["autoMode"]["environment"]:
+        sys.exit("managed key 'autoMode' was not enforced over the existing value")
+    if merged["autoMode"].get("hard_deny") != SAMPLE["autoMode"]["hard_deny"]:
+        sys.exit("autoMode.hard_deny set on the machine was not preserved")
+
+
 def main() -> None:
-    script, dest = sys.argv[1], sys.argv[2]
+    script, dest, profile = sys.argv[1], sys.argv[2], sys.argv[3]
 
     for stdin in ("", "not json", "[]"):
-        out = run(script, stdin)
+        empty = run(script, stdin)
         for key in ("permissions", "hooks", "statusLine"):
-            if key not in out:
+            if key not in empty:
                 sys.exit(f"managed key {key!r} missing for input {stdin!r}")
 
     merged = run(script, json.dumps(SAMPLE))
@@ -78,6 +139,8 @@ def main() -> None:
     # A deny rule also blocks Edit and `cat`, so a wildcard would lock out templates.
     if "Read(//**/.env.*)" in deny:
         sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
+
+    check_auto_mode(profile, run(script, ""), merged)
 
     for cmd in commands(merged):
         exe = cmd.split()[0]
