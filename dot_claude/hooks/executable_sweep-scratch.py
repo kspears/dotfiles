@@ -50,6 +50,11 @@ changed, or when it is nested deeper than the process may hold folders open at
 once (or, before Python 3.12, deeper than its recursion limit). Nothing reports
 such a tree: it stays until the folder is dealt with.
 
+Two cases end with part of an examined tree left behind, as any file that
+cannot be deleted does. A folder that can be listed but not entered, and holds
+no folder of its own, keeps its files. Before Python 3.12, a tree within a level
+or two of the recursion limit can pass the check and then stop the delete.
+
 An idle scratchpad is first renamed to `scratchpad.swept.<time>` and then
 deleted. Its session, if it wakes, finds the scratchpad gone and not half
 deleted, and a sweep that is killed part way, as happens to a background hook
