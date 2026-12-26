@@ -13,6 +13,7 @@ Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination> 
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -26,7 +27,9 @@ SAMPLE = {
 AUTO_LISTS = ("environment", "allow", "soft_deny")
 # A narrow allow rule resolves before the auto-mode classifier, so none may cover these.
 GATED = ("gh pr merge 1 --squash", "gh repo delete x", "gh repo edit x --visibility public",
-         "gh release create v1")
+         "gh repo create x --public", "gh release create v1",
+         "gh pr merge --squash --delete-branch 1", "gh repo archive x",
+         "gh release upload v1 app.zip", "gh api -X PUT repos/o/r/pulls/1/merge")
 SUBAGENT_MODEL = "opus"
 
 
@@ -53,6 +56,20 @@ def commands(settings: dict):
                 yield hook["command"]
 
 
+def covers(rule: str, cmd: str) -> bool:
+    """Whether a Bash permission rule matches the command, read as Claude Code reads it."""
+    if rule == "Bash":
+        return True
+    if not (rule.startswith("Bash(") and rule.endswith(")")):
+        return False
+    pattern = rule[len("Bash("):-1]
+    if pattern.endswith(":*"):  # the older spelling of a trailing wildcard
+        pattern = pattern[:-2] + " *"
+    regex = ".*".join(re.escape(part) for part in pattern.split("*"))
+    bare = pattern.endswith(" *") and cmd == pattern[:-2]
+    return bare or re.fullmatch(regex, cmd) is not None
+
+
 def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
     """Home manages autoMode and the default mode; work leaves both to the machine."""
     if profile == "work":
@@ -77,11 +94,8 @@ def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
             if not all(isinstance(e, str) and e.strip() for e in entries):
                 sys.exit(f"autoMode.{key} should hold only non-empty strings")
         for rule in out["permissions"]["allow"]:
-            if not rule.startswith("Bash("):
-                continue
-            prefix = rule[len("Bash("):-1].removesuffix("*")
             for cmd in GATED:
-                if cmd.startswith(prefix):
+                if covers(rule, cmd):
                     sys.exit(f"{rule} approves `{cmd}` before the classifier sees it")
     if merged["autoMode"]["environment"] == SAMPLE["autoMode"]["environment"]:
         sys.exit("managed key 'autoMode' was not enforced over the existing value")

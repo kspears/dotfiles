@@ -27,8 +27,8 @@ what it did live.
   instruction files for conflicts with existing rules, and run the repository's checks. No review
   agents and no separate proof, with one exception: to merge a Quick change without asking, unless it
   is only docs, comments, or assets that trigger no deploy (agent rules, skills, hooks, and settings
-  never count as that), first have one independent reviewer at low
-  effort confirm that Quick is the right level.
+  never count as that), first have one independent reviewer at low effort confirm that Quick is the
+  right level.
 - **Standard** (the default, and the lowest level for any other change to code or scripts): features,
   bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose steps touch live
   systems or data. Proof, then two independent reviews in parallel, one focused on correctness at
@@ -110,7 +110,8 @@ the same diff.
 
 Give each review, and the proof at Deep, to a fresh agent or session with the same inputs. If you cannot
 start one, do the review yourself, do not call it independent, and mark the independent review as not done
-in the hand-over. Without an independent review, do not merge without asking.
+in the hand-over. Without an independent review, do not merge without asking, apart from the docs-only
+change section 7 exempts.
 
 ## 4. Triage the findings
 
@@ -194,13 +195,15 @@ Then run `gh pr merge <number> --squash --delete-branch --match-head-commit <sha
 proved and reviewed. If the head has moved, the merge fails: review what was added before trying again. If
 the merge itself deploys, the deploy must be allowed too.
 
-Deploy after the merge only when the global rules allow it: the tool's preview shows what will change live
-and shows no destroy or replace, and the PR gives a rollback that restores data and state. Run the check the
-PR names for after the deploy. If it fails, roll back, open a PR that reverts the change, and report. Add what was merged, what was deployed, and
-the result of that check to the criteria table.
+Before deploying, confirm that the PR shows as merged and that the local default branch holds its commit: a
+merge queue only queues the PR. Deploy after the merge only when the global rules allow it: the tool's
+preview shows what will change live and shows no destroy or replace, and the PR gives a rollback that
+restores data and state. Run the check the PR names for after the deploy. If it fails, roll back, open a PR
+that reverts the change, and report. Add what was merged, what was deployed, and the result of that check to
+the criteria table.
 
 ## 8. Hand over
 
-Tell the user, in this order: what is open or needs their decision, what was merged and deployed, the decisions
-made without asking, the criteria table under the quoted request, the number of rounds, one line on each finding declined, and anything left out
-of the PR for privacy.
+Tell the user, in this order: what is open or needs their decision, what was merged and deployed, the
+decisions made without asking, the criteria table under the quoted request, the number of rounds, one line on
+each finding declined, and anything left out of the PR for privacy.

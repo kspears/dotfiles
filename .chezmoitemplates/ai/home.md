@@ -51,6 +51,7 @@ Do without asking:
   state, not only code. Where the tool cannot preview, or rolling back would not restore data,
   ask. Verify the live system; if the check fails, roll back, open a PR that reverts the change,
   and report. Where merging itself deploys, the merge is allowed only if the deploy is.
+  `tofu apply` and `make apply` show a permission prompt every time, whatever the preview says.
 
 When you do ask: one message with everything in it, each item self-contained, and keep working on
 whatever does not depend on the answer.
