@@ -7,8 +7,8 @@ description: Review, prove, and hand over finished work - pick the review level,
 
 The user decides from evidence that the result meets the criteria set at the start, not by reading the
 diff. The global rules say what needs the user's approval. Nothing here overrides them: one-way doors,
-deleting files, public interfaces, and repositories the user does not own still mean asking first,
-including for a review fix.
+deleting files (other than your own scratch files, as section 2 describes), public interfaces, and
+repositories the user does not own still mean asking first, including for a review fix.
 
 Work in this order: level, proof, reviews, fixes and rechecks, then the PR and the hand-over. Never open
 the PR before the level's proof and reviews are done.
@@ -72,9 +72,12 @@ temp directory, and a day of them can fill the disk.
 - Once the criteria table holds the evidence from a round, delete the clones, build output, and
   dependency folders this work created in scratch. Keep the small files the hand-over cites, such as
   logs and screenshots.
+- In Claude Code, delete them with `~/.claude/hooks/sweep-scratch.py --clear <path>...`. It deletes
+  only inside a Claude Code scratchpad and refuses any other path, so it needs no confirmation.
+- Anywhere else, the global rules apply as written: files you created yourself in the session's own
+  scratch or temp directory need no confirmation, and `rm -rf` still needs approval.
+- Delete only what this work created. Never clear another session's scratch.
 - Tell every agent you start to do the same before it reports.
-- Delete only inside the session's own scratch directory, and only what this work created there. The
-  global rules allow that without asking; they still cover every other deletion.
 
 ## 3. Get independent reviews
 
