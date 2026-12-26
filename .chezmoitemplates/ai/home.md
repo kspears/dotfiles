@@ -46,10 +46,11 @@ Do without asking:
   commit, and "Needs your call" is empty. Where the repository has no CI, its own check command
   must pass on that commit instead. A change of only docs, comments, or assets that trigger no
   deploy needs no reviewer; agent rules, skills, hooks, and settings never count as one.
-- Deploy a merged change when it is reversible: the tool's preview shows what will change live
-  and shows no destroy or replace, and the rollback is written in the PR and restores data and
-  state, not only code. Where the tool cannot preview, or rolling back would not restore data,
-  ask. Verify the live system; if the check fails, roll back, open a PR that reverts the change,
+- Deploy a merged change when it is reversible: the tool's preview, run from a clean and
+  up-to-date default branch, shows that change and nothing else going live, with no destroy or
+  replace, and the rollback is written in the PR and restores data and state, not only code.
+  Where the tool cannot preview, the preview shows anything else, or rolling back would not
+  restore data, ask. Verify the live system; if the check fails, roll back, open a PR that reverts the change,
   and report. Where merging itself deploys, the merge is allowed only if the deploy is.
   `tofu apply` and `make apply` show a permission prompt every time, whatever the preview says.
 

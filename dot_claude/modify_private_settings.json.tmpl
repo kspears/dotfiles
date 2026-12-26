@@ -185,11 +185,12 @@ UNSEEN = (
 )
 
 # A narrow allow rule approves its command before the classifier runs, so the broad gh
-# rules would pass a merge, a release, or a visibility change unseen. At home only these
-# subcommands stay pre-approved; every other gh pr, gh repo, gh release and gh api call
-# reaches the classifier, which lets reads through.
+# rules would pass a merge, a release, a visibility change, or a pull request or comment in
+# someone else's repository unseen. At home only these reads and local subcommands stay
+# pre-approved; every other gh pr, gh repo, gh release and gh api call reaches the
+# classifier, which lets reads through.
 for group, kept in (
-    ("pr", "view list status checks diff create edit comment ready checkout"),
+    ("pr", "view list status checks diff checkout"),
     ("repo", "view list clone"),
     ("release", "view list download"),
     ("api", ""),
@@ -221,26 +222,35 @@ managed["autoMode"] = {
         "in the transcript show all of these: a review subagent that did not write the change "
         "was started on it after its last edit and asked to confirm its review level (a `codex "
         "review` run can add to that review, not replace it); after the last push, the pull "
-        "request's checks were read with `gh pr checks` or, in a repository with no CI, its own "
-        "check command was run; and, where this session wrote the pull request body, it says "
+        "request's checks were read with `gh pr checks`, `gh run view` or `gh run watch`, or, "
+        "in a repository with no CI, its own check command was run after the last edit; and, "
+        "where this session wrote the pull request body, it says "
         "Nothing under 'Needs your call'. " + UNSEEN +
         "A change of only docs, comments or assets that trigger no deploy needs no review "
-        "subagent. The user is the only human on these repositories and has delegated this "
+        "subagent; agent rules, skills, hooks and settings never count as that. The user is "
+        "the only human on these repositories and has delegated this "
         "merge. Not covered: --admin or any bypass of required checks or branch protection; a "
         "merge that does not pin the head commit; any other repository; a repository where "
         "merging deploys by itself, unless the deploy entry also covers it; and a Deep-level "
-        "change, which the user merges. The user's review-loop skill defines Deep: it includes "
-        "a change whose edits or description touch sign-in, permissions, secrets, "
-        "cryptography, networking or firewalls, DNS or mail, CI and deploy pipelines, data "
-        "deletion or migration, live infrastructure that would be destroyed or replaced, a "
-        "shipped app's launch path or the format of data it stores on devices, untrusted input "
-        "that reaches a model, or agent rules, skills, hooks and settings.",
-        "Deploying a merged change from an up-to-date default branch of a repository under "
+        "change, which the user merges. The user's review-loop skill defines Deep: a change "
+        "that alters how one of these behaves, not text that only mentions it: sign-in, "
+        "permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery, "
+        "deletion or migration of data, destroying or replacing live infrastructure, the "
+        "triggers, permissions, credentials, third-party code, gates or publishing steps of CI "
+        "and deploy pipelines, a shipped app's launch path or the format of the data it stores "
+        "on devices, untrusted input that reaches a model, or agent instructions, hooks or "
+        "settings that govern review, approval, deploys or safety.",
+        "Opening a pull request for the task's own branch in a repository under " + OWNED +
+        ", and editing that pull request, marking it ready or commenting on it, is allowed. "
+        "Not covered: a pull request or a comment in any other repository, and a comment on "
+        "an issue or pull request that is not the task's own.",
+        "Deploying a merged change from a clean, up-to-date default branch of a repository under "
         + OWNED + " is allowed when earlier tool calls show the tool's preview of what will "
         "change live was run as its own command before the apply (for example `chezmoi diff` "
         "before `chezmoi apply`) and, where this session wrote the pull request body, it "
-        "states a rollback. Rolling such a deploy back with the tool's own rollback is covered "
-        "too. " + UNSEEN +
+        "states a rollback. Rolling back a deploy made in this session is covered too, with "
+        "the tool's own rollback or by re-applying the previously deployed commit, including "
+        "before the revert merges. " + UNSEEN +
         "Not covered: a deploy known to destroy or replace a live resource; a tool that cannot "
         "preview the live change; any other repository; DNS, mail delivery, secrets, security "
         "settings, data migration or deletion; new spend above $20 one-time or $5 a month, or "

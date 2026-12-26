@@ -196,11 +196,11 @@ proved and reviewed. If the head has moved, the merge fails: review what was add
 the merge itself deploys, the deploy must be allowed too.
 
 Before deploying, confirm that the PR shows as merged and that the local default branch holds its commit: a
-merge queue only queues the PR. Deploy after the merge only when the global rules allow it: the tool's
-preview shows what will change live and shows no destroy or replace, and the PR gives a rollback that
-restores data and state. Run the check the PR names for after the deploy. If it fails, roll back, open a PR
-that reverts the change, and report. Add what was merged, what was deployed, and the result of that check to
-the criteria table.
+merge queue only queues the PR. Deploy after the merge only when the global rules allow it: the checkout
+is clean and up to date, the tool's preview shows this change and nothing else going live, with no destroy
+or replace, and the PR gives a rollback that restores data and state. Run the check the PR names for after
+the deploy. If it fails, roll back, open a PR that reverts the change, and report. Add what was merged, what
+was deployed, and the result of that check to the criteria table.
 
 ## 8. Hand over
 

@@ -29,7 +29,10 @@ AUTO_LISTS = ("environment", "allow", "soft_deny")
 GATED = ("gh pr merge 1 --squash", "gh repo delete x", "gh repo edit x --visibility public",
          "gh repo create x --public", "gh release create v1",
          "gh pr merge --squash --delete-branch 1", "gh repo archive x",
-         "gh release upload v1 app.zip", "gh api -X PUT repos/o/r/pulls/1/merge")
+         "gh release upload v1 app.zip", "gh release delete v1", "gh repo rename x y",
+         "gh pr merge --admin 1", "gh pr create --repo o/r --fill", "gh pr comment 5 --body x",
+         "gh api -X PUT repos/o/r/pulls/1/merge", "gh api --method DELETE repos/o/r",
+         "gh api repos/o/r/pulls/1/merge -X PUT", "gh api graphql -f query=mutation")
 SUBAGENT_MODEL = "opus"
 
 
@@ -135,7 +138,7 @@ def main() -> None:
     if "Read(//**/.env.*)" in deny:
         sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
 
-    check_auto_mode(profile, empty, merged)
+    check_auto_mode(profile, run(script, ""), merged)
 
     for cmd in commands(merged):
         exe = cmd.split()[0]
