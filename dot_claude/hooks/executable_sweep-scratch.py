@@ -43,15 +43,18 @@ Nothing is deleted on another volume. A tree that holds a mount point, such as
 an attached disk image, loses none of its files, to the sweep or to --clear:
 deleting a tree does not stop at a mount point by itself. Looking for one can
 leave a folder that its owner could not open readable, and nothing else changed.
-A tree nested deeper than the process may hold folders open at once (or, before
-Python 3.12, deeper than its recursion limit) is left alone whole.
+
+What cannot be examined is not deleted. A tree is also left alone whole when a
+folder in it cannot be opened even after its permissions are tried, or when it
+is nested deeper than the process may hold folders open at once (or, before
+Python 3.12, deeper than its recursion limit).
 
 An idle scratchpad is first renamed to `scratchpad.swept.<time>` and then
 deleted. Its session, if it wakes, finds the scratchpad gone and not half
 deleted, and a sweep that is killed part way, as happens to a background hook
-when a headless run ends, is finished by the next one. What cannot be deleted
-stays under that name and is tried again by every sweep; it does not hold up
-the session's later scratchpads.
+when a headless run ends, is finished by the next one. A file that cannot be
+deleted stays under that name and is tried again by every sweep; it does not
+hold up the session's later scratchpads.
 
 As a command, for a person or an agent:
 
@@ -107,28 +110,33 @@ def is_own_dir(path: str, device=None) -> bool:
 
 
 def one_volume(top: str, device: int, unlock: bool) -> bool:
-    """True when the directory `top` and every directory below it that a delete
-    could reach are on `device`, so that no volume is mounted where files would
-    be removed. Links are not followed. Checked before a tree is deleted.
+    """True when the directory `top` and every directory below it are on
+    `device`, so that no volume is mounted anywhere inside. Links are not
+    followed. Checked before a tree is deleted.
 
     The walk goes by directory descriptor, so a path too long to name is no
     obstacle. With `unlock`, a directory its owner cannot list or enter is
-    opened up on the way, as deleting it needs anyway; without it, the walk
-    changes nothing. A directory that still cannot be opened is passed over: a
-    delete cannot get into it either. Any other failure counts as False.
+    opened up on the way, as deleting it needs anyway, and the answer is False
+    if anything at all could not be examined: whether a delete could still get
+    in there is not something to reason about.
+
+    Without `unlock`, for a dry run, the walk changes nothing and passes over
+    what it cannot open, so it can say True of a tree that a sweep then leaves.
     """
     def walkable(name: str, dir_fd=None) -> bool:
         """True for a directory to walk into. LookupError if it is off-volume."""
         try:
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(info.st_mode):
-                return False        # a link, even one to a folder: not followed
-            if info.st_dev != device:
-                raise LookupError(name)
-            if unlock and info.st_mode & 0o500 != 0o500:
-                os.chmod(name, 0o700, dir_fd=dir_fd)
         except PermissionError:
+            if unlock:
+                raise
             return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False            # a link, even one to a folder: not followed
+        if info.st_dev != device:
+            raise LookupError(name)
+        if unlock and info.st_mode & 0o500 != 0o500:
+            os.chmod(name, 0o700, dir_fd=dir_fd)
         return True
 
     failed = []
@@ -141,10 +149,11 @@ def one_volume(top: str, device: int, unlock: bool) -> bool:
         for _, dirnames, _, here in os.fwalk(top, onerror=failed.append):
             dirnames[:] = [name for name in dirnames if walkable(name, here)]
     except PermissionError:
-        return True
+        return not unlock
     except (OSError, LookupError, RecursionError):
         return False
-    return all(isinstance(err, PermissionError) for err in failed)
+    # os.fwalk reports a directory it could not open and carries on without it.
+    return all(not unlock and isinstance(err, PermissionError) for err in failed)
 
 
 def subdirs(path: str) -> list:
