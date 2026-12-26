@@ -26,9 +26,9 @@ what it did live.
   where one exists. Reread the diff, check statements about how something works against the code, check
   instruction files for conflicts with existing rules, and run the repository's checks. No review
   agents and no separate proof, with one exception: to merge a Quick change without asking, unless it
-  is only docs, comments, or assets that trigger no deploy (agent rules, skills, hooks, and settings
-  never count as that), first have one independent reviewer at low effort confirm that Quick is the
-  right level.
+  is only docs, comments, or assets that trigger no deploy (agent rules, skills, hooks, settings, and
+  runbooks for live systems never count as that), first have one independent reviewer at low effort
+  confirm that Quick is the right level.
 - **Standard** (the default, and the lowest level for any other change to code or scripts): features,
   bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose steps touch live
   systems or data. Proof, then two independent reviews in parallel, one focused on correctness at
@@ -184,23 +184,26 @@ that held it.
   fix you only reread yourself needs a reviewer's recheck before this merge. Your own choice of level does
   not count, and a Deep change always waits for the user.
 - No reviewer is needed for a Quick change of only docs, comments, or assets that trigger no deploy. Agent
-  rules, skills, hooks, and settings never count as that.
-- No correctness, security, or criteria problem is open, and the commits on the PR are the ones that were
-  proved and reviewed.
+  rules, skills, hooks, settings, and runbooks for live systems never count as that.
+- No correctness, security, or criteria problem is open, the commits on the PR are the ones that were
+  proved and reviewed, and the PR still targets the base branch it was reviewed against.
 - CI is green on the PR's last commit. Where the repository has no CI, its own check command passes on
   that commit.
 - `## Needs your call` holds no escalation: it reads `Nothing. Safe to review at skim depth.`
 
 Then run `gh pr merge <number> --squash --delete-branch --match-head-commit <sha>` with the SHA that was
 proved and reviewed. If the head has moved, the merge fails: review what was added before trying again. If
-the merge itself deploys, the deploy must be allowed too.
+the merge itself deploys, the deploy must be allowed too: run its preview before the merge, from the
+reviewed head once it holds the current default branch.
 
 Before deploying, confirm that the PR shows as merged and that the local default branch holds its commit: a
 merge queue only queues the PR. Deploy after the merge only when the global rules allow it: the checkout
 is clean and up to date, the tool's preview shows this change and nothing else going live, with no destroy
-or replace, and the PR gives a rollback that restores data and state. Run the check the PR names for after
-the deploy. If it fails, roll back, open a PR that reverts the change, and report. Add what was merged, what
-was deployed, and the result of that check to the criteria table.
+or replace, and the PR names the check to run after the deploy and a rollback that restores data and state.
+Without a named check, ask. Run it after the deploy. If it fails, roll back, open a PR that reverts the
+change, and report; roll back only while this deploy is still what is live, and ask if something else has
+gone live since. Add what was merged, what was deployed, and the result of that check to the criteria
+table.
 
 ## 8. Hand over
 

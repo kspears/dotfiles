@@ -49,12 +49,14 @@ Do without asking:
   never count as one.
 - Deploy a merged change when it is reversible: the tool's preview, run from a clean and
   up-to-date default branch, shows that change and nothing else going live, with no destroy or
-  replace, and the rollback is written in the PR and restores data and state, not only code.
-  Where the tool cannot preview, the preview shows anything else, or rolling back would not
-  restore data, ask. Verify the live system; if the check fails, roll back, open a PR that
-  reverts the change, and report. Where merging itself deploys, the merge is allowed only if the
-  deploy is. `tofu apply` and `make apply` show a permission prompt every time, whatever the
-  preview says.
+  replace, and the PR names the live check to run afterwards and a rollback that restores data
+  and state, not only code. Where the tool cannot preview, the preview shows anything else, or
+  rolling back would not restore data, ask. Run the live check; if it fails, roll back, open a
+  PR that reverts the change, and report. Roll back only while this deploy is still what is
+  live: if something else has gone live since, ask. Where merging itself deploys, run the
+  preview before the merge, from the reviewed head once it holds the current default branch;
+  the merge is allowed only if that deploy would be. `tofu apply` and `make apply` show a
+  permission prompt every time, whatever the preview says.
 
 When you do ask: one message with everything in it, each item self-contained, and keep working on
 whatever does not depend on the answer.
