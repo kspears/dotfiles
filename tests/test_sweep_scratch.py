@@ -220,6 +220,24 @@ class SweepScratchTest(ScratchTestCase):
             self.run_event("Stop", own=path)
             self.assertGreater(time.time() - os.stat(path).st_mtime, 71 * HOUR, path)
 
+    def test_heartbeat_does_not_follow_a_linked_temp_directory(self):
+        real = os.path.join(self.base, "elsewhere")
+        os.rename(self.root, real)
+        os.symlink(real, self.root)
+        pad = os.path.join(real, "s", "111", "scratchpad")
+        os.makedirs(pad)
+        self.age(pad, 72)
+        self.run_event("Stop", own=os.path.join(self.root, "s", "111", "scratchpad"))
+        self.assertGreater(time.time() - os.stat(pad).st_mtime, 71 * HOUR)
+
+    def test_unusable_scratchpad_path_in_the_payload_is_silent(self):
+        idle = self.scratchpad("s", "111", idle_hours=72)
+        for own in ("bad\x00path", "bad\udcffpath", 5, ["x"], None):
+            payload = {"hook_event_name": "SessionStart", "scratchpad_dir": own}
+            res = run_hook("sweep-scratch.py", payload, env=self.env)
+            self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), repr(own))
+        self.assertFalse(os.path.exists(idle))
+
     def test_dry_run_lists_and_deletes_nothing(self):
         idle = self.scratchpad("s", "111", idle_hours=30)
         fresh = self.scratchpad("s", "222", idle_hours=1)
@@ -268,8 +286,11 @@ class ClearTest(ScratchTestCase):
         os.chmod(os.path.join(clone, "locked"), 0)
         os.chmod(os.path.join(clone, "src", "a.go"), 0o444)
         os.chmod(os.path.join(clone, "src"), 0o555)
+        os.chmod(self.pad, 0o755)
         self.assertCleared(self.cli("--clear", clone))
         self.assertFalse(os.path.exists(clone))
+        # Unlocking the tree must not reach the folder that holds it.
+        self.assertEqual(os.stat(self.pad).st_mode & 0o777, 0o755)
 
     def test_missing_path_is_not_an_error(self):
         self.assertCleared(self.cli("--clear", os.path.join(self.pad, "gone")))
@@ -301,13 +322,53 @@ class ClearTest(ScratchTestCase):
             os.path.join(self.pad, "..", "tasks", "out"),      # climbs out
             os.path.join(self.pad, "exit", "clone"),           # leaves through a link
             self.base,
-            "/",
+            "",
         ]
         for path in refused:
             with self.subTest(path=path):
                 self.assertRefused(self.cli("--clear", path))
         for path in (outside, tasks, deep, os.path.join(self.pad, "clone", "src", "a.go")):
             self.assertTrue(os.path.exists(path), path)
+
+    def test_links_between_sessions_are_refused(self):
+        other = self.scratchpad("s", "222", files=("clone/f",))
+        os.symlink(other, os.path.join(self.pad, "peer"))                    # inside a scratchpad
+        os.symlink(os.path.dirname(other), os.path.join(self.root, "s", "7"))  # a session folder
+        for path in (os.path.join(self.pad, "peer", "clone"),
+                     os.path.join(self.root, "s", "7", "scratchpad", "clone")):
+            with self.subTest(path=path):
+                self.assertRefused(self.cli("--clear", path))
+        self.assertTrue(os.path.isfile(os.path.join(other, "clone", "f")))
+
+    def test_linked_temp_directory_is_refused(self):
+        real = os.path.join(self.base, "elsewhere")
+        os.rename(self.root, real)
+        os.symlink(real, self.root)
+        self.assertRefused(self.cli("--clear", os.path.join(self.pad, "clone")))
+        self.assertTrue(os.path.isdir(os.path.join(real, "s", "111", "scratchpad", "clone")))
+
+    def test_link_above_the_temp_directory_is_allowed(self):
+        # macOS reaches /private/tmp through the /tmp link.
+        alias = os.path.join(os.path.dirname(self.base), os.path.basename(self.base) + "-alias")
+        os.symlink(self.base, alias)
+        self.addCleanup(os.unlink, alias)
+        rel = os.path.relpath(os.path.join(self.pad, "clone"), self.base)
+        self.assertCleared(self.cli("--clear", os.path.join(alias, rel)))
+        self.assertFalse(os.path.exists(os.path.join(self.pad, "clone")))
+
+    def test_empty_argument_does_not_mean_the_current_folder(self):
+        clone = os.path.join(self.pad, "clone")
+        self.assertRefused(self.cli("--clear", "", cwd=clone))
+        self.assertTrue(os.path.isdir(clone))
+
+    def test_a_flag_after_clear_deletes_nothing(self):
+        one = os.path.join(self.pad, "one.txt")
+        for args in (("--clear", one, "--dry-run"), ("--clear", "--dry-run", one),
+                     ("--clear", one, "--clear")):
+            res = self.cli(*args)
+            self.assertNotEqual(res.returncode, 0, args)
+            self.assertIn("usage:", res.stderr)
+        self.assertTrue(os.path.isfile(one))
 
     def test_a_refused_path_does_not_stop_the_others(self):
         res = self.cli("--clear", self.base, os.path.join(self.pad, "one.txt"))

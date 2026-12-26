@@ -23,8 +23,10 @@ subfolder, loses its scratchpad: Claude Code already tells sessions that routine
 cleanup may clear it.
 
 A sweep deletes only directories named `scratchpad`, owned by this user, exactly
-two real directories below the temp directory. No symlink is followed at any
-level, so nothing outside the temp directory is reached.
+two directories below the temp directory. Every folder from the temp directory
+down must be a real directory: no symlink is followed at any level, by the
+sweep, the heartbeat or --clear. Links above the temp directory, such as macOS's
+/tmp, are the system's and are allowed.
 
 As a command, for a person or an agent:
 
@@ -33,7 +35,8 @@ As a command, for a person or an agent:
 
 --clear is how an agent deletes the clones and build output it left in its
 scratchpad. It refuses any path that is not strictly inside a scratchpad, so it
-is safe to run without the confirmation that `rm -rf` needs.
+is safe to run without the confirmation that `rm -rf` needs. It cannot tell
+whose scratchpad a path is in: deleting only your own is the caller's job.
 
 As a hook it is fail-open like the others: on any error the scratchpad stays for
 the next sweep, and nothing is reported to the session.
@@ -65,7 +68,7 @@ def is_own_dir(path: str) -> bool:
     """True for a real directory, not a link to one, that this user owns."""
     try:
         info = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a NUL or unencodable character
         return False
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
@@ -79,14 +82,37 @@ def subdirs(path: str) -> list:
         return []
 
 
-def scratchpad_parts(path: str, root: str):
-    """path relative to root as a list, if it is a scratchpad or inside one:
-    [project, session, "scratchpad", ...]. None for any other path. Both
-    arguments must already have their symlinks resolved."""
-    parts = os.path.relpath(path, root).split(os.sep)
-    if len(parts) < 3 or parts[0] == os.pardir or parts[2] != "scratchpad":
+def locate(path: str, root: str):
+    """Where path sits below the temp directory `root`, as a list of names:
+    [project, session, "scratchpad", ...]. None unless path is a scratchpad or
+    inside one, and every folder from root down to path's parent is a real
+    directory this user owns. path itself is not examined and may be a link.
+
+    Nothing is resolved with realpath, which would follow a link and then accept
+    wherever it led. The root is found among path's own leading folders by
+    identity, so /tmp and /private/tmp spellings both work.
+    """
+    try:
+        if not is_own_dir(root):
+            return None
+        root_info = os.lstat(root)
+        names = os.path.abspath(path).split(os.sep)
+        for i in range(1, len(names)):
+            here = os.sep.join(names[:i]) or os.sep
+            if os.path.samestat(os.lstat(here), root_info):
+                break
+        else:
+            return None
+    except (OSError, ValueError):
         return None
-    return parts
+    below = names[i:]
+    if len(below) < 3 or below[2] != "scratchpad":
+        return None
+    for name in below[:-1]:
+        here = os.path.join(here, name)
+        if not is_own_dir(here):
+            return None
+    return below
 
 
 def last_activity(scratchpad: str) -> float:
@@ -157,20 +183,18 @@ def sweep(own, dry_run: bool) -> None:
 
 def clear(paths) -> int:
     """Delete each path that lies strictly inside a scratchpad; refuse the rest."""
-    root = os.path.realpath(temp_root())
+    root = temp_root()
     status = 0
     for path in paths:
-        full = os.path.abspath(path)
-        # Resolve links in the folders above the target, never the target itself:
-        # a link is deleted as a link.
-        target = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
-        parts = scratchpad_parts(target, root)
-        if not parts or len(parts) < 4 or not is_own_dir(os.path.join(root, *parts[:3])):
-            print("sweep-scratch: not deleting %s: it is not inside a Claude Code scratchpad "
-                  "under %s. Ask the user before deleting it another way." % (path, root),
-                  file=sys.stderr)
+        below = locate(path, root) if path else None
+        if not below or len(below) < 4:
+            print("sweep-scratch: not deleting %r: it is not inside a Claude Code scratchpad "
+                  "under %s, or a folder on the way to it is a link. Ask the user before "
+                  "deleting it another way." % (path, root), file=sys.stderr)
             status = 1
             continue
+        # The target itself may be a link: it is then deleted as a link.
+        target = os.path.abspath(path)
         try:
             if is_own_dir(target):
                 remove_tree(target)
@@ -192,7 +216,8 @@ def clear(paths) -> int:
 def main() -> None:
     args = sys.argv[1:]
     if args[:1] == ["--clear"]:
-        if len(args) < 2:
+        # A flag after --clear is a mistake, not a path to delete.
+        if len(args) < 2 or "--dry-run" in args or args.count("--clear") > 1:
             sys.exit("usage: sweep-scratch.py --clear PATH...")
         sys.exit(clear(args[1:]))
     if args == ["--dry-run"]:
@@ -203,9 +228,8 @@ def main() -> None:
 
     payload = read_payload(EMPTY)
     own = payload.get("scratchpad_dir")
-    root = os.path.realpath(temp_root())
     if (not isinstance(own, str) or not is_own_dir(own)
-            or len(scratchpad_parts(os.path.realpath(own), root) or ()) != 3):
+            or len(locate(own, temp_root()) or ()) != 3):
         own = None
     if own:
         try:

@@ -67,8 +67,8 @@ clean-context agent runs the proof instead of you (section 3 says how).
 Proof and review runs leave clones, build output, and dependency folders in the session's scratch or
 temp directory, and a day of them can fill the disk.
 
-- To compare versions, reuse one checkout: switch it, or add one `git worktree`. Do not clone again
-  for each run or each round.
+- To compare versions, reuse one checkout: switch it, or add one `git worktree` and take it away
+  with `git worktree remove` when the proof is done. Do not clone again for each run or each round.
 - Once the criteria table holds the evidence from a round, delete the clones, build output, and
   dependency folders this work created in scratch. Keep the small files the hand-over cites, such as
   logs and screenshots.
