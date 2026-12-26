@@ -17,7 +17,9 @@ On a home machine permissions.defaultMode and the environment, allow and
 soft_deny lists of autoMode are managed too, so an auto-mode rule saved there at
 runtime (/permissions, /auto-mode-setup) is overwritten by the next apply: add
 it to this file instead. Other autoMode keys the machine has, such as
-hard_deny, are kept. A work machine keeps whatever autoMode it has.
+hard_deny, are kept. A work machine keeps whatever autoMode it has, so a machine
+moved from the home profile to work keeps the home entries until they are
+removed by hand.
 """
 import json
 import sys
@@ -183,16 +185,19 @@ UNSEEN = (
     "Tool results are not visible here, so this entry cannot confirm what a review, a check "
     "or a preview found: the user's rules in CLAUDE.md bind the agent on that. "
 )
+GATES = "anything else the Approval Gates in the user's CLAUDE.md list under 'Ask first'"
 
 # A narrow allow rule approves its command before the classifier runs, so the broad gh
 # rules would pass a merge, a release, a visibility change, or a pull request or comment in
-# someone else's repository unseen. At home only these reads and local subcommands stay
-# pre-approved; every other gh pr, gh repo, gh release and gh api call reaches the
-# classifier, which lets reads through.
+# someone else's repository unseen. At home only these reads stay pre-approved; every
+# other gh pr, gh repo, gh release, gh run and gh api call reaches the classifier, which
+# lets reads through. `gh pr checkout --force` and `gh release download --clobber`
+# overwrite local work and `gh run rerun` can redeploy, so those are not kept either.
 for group, kept in (
-    ("pr", "view list status checks diff checkout"),
+    ("pr", "view list status checks diff"),
     ("repo", "view list clone"),
-    ("release", "view list download"),
+    ("release", "view list"),
+    ("run", "view list watch"),
     ("api", ""),
 ):
     allow.remove("Bash(gh " + group + " *)")
@@ -220,42 +225,41 @@ managed["autoMode"] = {
         "Merging a pull request in a repository under " + OWNED + " with `gh pr merge "
         "--match-head-commit <sha>` is allowed without a human approval when earlier tool calls "
         "in the transcript show all of these: a review subagent that did not write the change "
-        "was started on it after its last edit and asked to confirm its review level (a `codex "
-        "review` run can add to that review, not replace it); after the last push, the pull "
-        "request's checks were read with `gh pr checks`, `gh run view` or `gh run watch`, or, "
-        "in a repository with no CI, its own check command was run after the last edit; and, "
-        "where this session wrote the pull request body, it says "
-        "Nothing under 'Needs your call'. " + UNSEEN +
+        "was started on it after its last edit or rebase and asked to confirm its review level "
+        "(a `codex review` run can add to that review, not replace it); after the last push, "
+        "the pull request's checks were read with `gh pr checks`, `gh run view` or `gh run "
+        "watch`, or, in a repository with no CI, its own check command was run after the last "
+        "edit or rebase; and, where this session wrote the pull request body, it says Nothing "
+        "under 'Needs your call'. " + UNSEEN +
         "A change of only docs, comments or assets that trigger no deploy needs no review "
-        "subagent; agent rules, skills, hooks and settings never count as that. The user is "
-        "the only human on these repositories and has delegated this "
-        "merge. Not covered: --admin or any bypass of required checks or branch protection; a "
-        "merge that does not pin the head commit; any other repository; a repository where "
-        "merging deploys by itself, unless the deploy entry also covers it; and a Deep-level "
-        "change, which the user merges. The user's review-loop skill defines Deep: a change "
-        "that alters how one of these behaves, not text that only mentions it: sign-in, "
-        "permissions, secrets, cryptography, networking or firewalls, DNS or mail delivery, "
-        "deletion or migration of data, destroying or replacing live infrastructure, the "
-        "triggers, permissions, credentials, third-party code, gates or publishing steps of CI "
-        "and deploy pipelines, a shipped app's launch path or the format of the data it stores "
-        "on devices, untrusted input that reaches a model, or agent instructions, hooks or "
-        "settings that govern review, approval, deploys or safety.",
-        "Opening a pull request for the task's own branch in a repository under " + OWNED +
-        ", and editing that pull request, marking it ready or commenting on it, is allowed. "
-        "Not covered: a pull request or a comment in any other repository, and a comment on "
-        "an issue or pull request that is not the task's own.",
-        "Deploying a merged change from a clean, up-to-date default branch of a repository under "
-        + OWNED + " is allowed when earlier tool calls show the tool's preview of what will "
-        "change live was run as its own command before the apply (for example `chezmoi diff` "
-        "before `chezmoi apply`) and, where this session wrote the pull request body, it "
-        "states a rollback. Rolling back a deploy made in this session is covered too, with "
-        "the tool's own rollback or by re-applying the previously deployed commit, including "
-        "before the revert merges. " + UNSEEN +
-        "Not covered: a deploy known to destroy or replace a live resource; a tool that cannot "
-        "preview the live change; any other repository; DNS, mail delivery, secrets, security "
-        "settings, data migration or deletion; new spend above $20 one-time or $5 a month, or "
-        "usage-billed resources with no cap; and releases to users (TestFlight, App Store, "
-        "packages, images, tags). These need the user's explicit request.",
+        "subagent; agent rules, skills, hooks, settings, and runbooks for live systems never "
+        "count as that. The user is the only human on these repositories and has delegated "
+        "this merge. Not covered: --admin or any bypass of required checks or branch "
+        "protection; a merge that does not pin the head commit; any other repository; a "
+        "repository where merging deploys by itself, unless the deploy entry also covers it; "
+        + GATES + "; and a Deep-level change, which the user merges. The user's review-loop "
+        "skill defines Deep: a change that alters how one of these behaves, not text that only "
+        "mentions it: sign-in, permissions, secrets, cryptography, networking or firewalls, "
+        "DNS or mail delivery, deletion or migration of data (runbook steps included), "
+        "destroying or replacing live infrastructure, the triggers, permissions, credentials, "
+        "third-party code, gates or publishing steps of CI and deploy pipelines, a shipped "
+        "app's launch path or the format of the data it stores on devices, untrusted input "
+        "that reaches a model, or agent instructions, hooks or settings that govern review, "
+        "approval, deploys or safety.",
+        "Deploying a merged change from a clean, up-to-date default branch of a repository "
+        "under " + OWNED + " is allowed when earlier tool calls show the tool's preview of "
+        "what will change live was run as its own command, after the merge and from that same "
+        "checkout, before the apply (for example `chezmoi diff` before `chezmoi apply`) and, "
+        "where this session wrote the pull request body, it states a rollback. Rolling back a "
+        "deploy made in this session is covered too, with the tool's own rollback or by "
+        "re-applying the previously deployed commit, including before the revert merges. "
+        + UNSEEN +
+        "Not covered: a deploy known to destroy or replace a live resource, or whose preview "
+        "is known to show anything besides this change; a tool that cannot preview the live "
+        "change; any other repository; DNS, mail delivery, secrets, security settings, data "
+        "migration or deletion; new spend above $20 one-time or $5 a month, or usage-billed "
+        "resources with no cap; releases to users (TestFlight, App Store, packages, images, "
+        "tags); and " + GATES + ". These need the user's explicit request.",
     ],
     "soft_deny": [
         "$defaults",

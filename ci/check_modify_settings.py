@@ -32,7 +32,9 @@ GATED = ("gh pr merge 1 --squash", "gh repo delete x", "gh repo edit x --visibil
          "gh release upload v1 app.zip", "gh release delete v1", "gh repo rename x y",
          "gh pr merge --admin 1", "gh pr create --repo o/r --fill", "gh pr comment 5 --body x",
          "gh api -X PUT repos/o/r/pulls/1/merge", "gh api --method DELETE repos/o/r",
-         "gh api repos/o/r/pulls/1/merge -X PUT", "gh api graphql -f query=mutation")
+         "gh api repos/o/r/pulls/1/merge -X PUT", "gh api graphql -f query=mutation",
+         "gh pr checkout 5 --force", "gh release download v1 --clobber",
+         "gh run rerun 1", "gh run delete 1")
 SUBAGENT_MODEL = "opus"
 
 

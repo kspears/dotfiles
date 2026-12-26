@@ -45,14 +45,16 @@ Do without asking:
   Quick or Standard and has seen its last commit, the review loop is clean, CI is green on that
   commit, and "Needs your call" is empty. Where the repository has no CI, its own check command
   must pass on that commit instead. A change of only docs, comments, or assets that trigger no
-  deploy needs no reviewer; agent rules, skills, hooks, and settings never count as one.
+  deploy needs no reviewer; agent rules, skills, hooks, settings, and runbooks for live systems
+  never count as one.
 - Deploy a merged change when it is reversible: the tool's preview, run from a clean and
   up-to-date default branch, shows that change and nothing else going live, with no destroy or
   replace, and the rollback is written in the PR and restores data and state, not only code.
   Where the tool cannot preview, the preview shows anything else, or rolling back would not
-  restore data, ask. Verify the live system; if the check fails, roll back, open a PR that reverts the change,
-  and report. Where merging itself deploys, the merge is allowed only if the deploy is.
-  `tofu apply` and `make apply` show a permission prompt every time, whatever the preview says.
+  restore data, ask. Verify the live system; if the check fails, roll back, open a PR that
+  reverts the change, and report. Where merging itself deploys, the merge is allowed only if the
+  deploy is. `tofu apply` and `make apply` show a permission prompt every time, whatever the
+  preview says.
 
 When you do ask: one message with everything in it, each item self-contained, and keep working on
 whatever does not depend on the answer.
@@ -76,7 +78,8 @@ whatever does not depend on the answer.
   `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
   default-branch deploy silently reverts it. Before the merge, the proof is the plan, dry run,
   or a non-production environment; verify the live system after the deploy. Deploy a feature
-  branch only with the user's say-so, then open its PR next.
+  branch only with the user's say-so, then open its PR next. The one exception is rolling a
+  failed deploy back to the version that was live before it.
 - When creating a new GitHub repository, push `main` before any feature branch so GitHub sets it
   as the default.
 - When asked to check a CI pipeline, run `gh run` commands directly rather than asking first.
