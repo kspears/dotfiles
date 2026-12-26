@@ -38,6 +38,15 @@ sweep, the heartbeat or --clear. Links above the temp directory, such as macOS's
 /tmp, are the system's and are allowed. A path containing ".." is refused: read
 as text it can name a different folder from the one the system would open.
 
+Nothing is deleted on another volume. A tree that holds a mount point, such as
+an attached disk image, is left alone whole, by the sweep and by --clear:
+deleting a tree does not stop at a mount point by itself.
+
+An idle scratchpad is first renamed to `scratchpad.swept` and then deleted. Its
+session, if it wakes, finds the scratchpad gone and not half deleted, and a
+sweep that is killed part way, as happens to a background hook when a headless
+run ends, is finished by the next one.
+
 As a command, for a person or an agent:
 
     sweep-scratch.py --dry-run         list what a sweep would delete
@@ -62,6 +71,9 @@ from _hookio import EMPTY, read_payload  # noqa: E402
 
 MAX_IDLE_HOURS = 24
 
+# What an idle scratchpad is renamed to, in its session folder, before deletion.
+SWEPT = "scratchpad.swept"
+
 # shutil.rmtree's error-handler argument was renamed in Python 3.12.
 _ON_ERROR = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
@@ -74,13 +86,43 @@ def temp_root() -> str:
     return os.path.join(base, "claude-%d" % os.getuid())
 
 
-def is_own_dir(path: str) -> bool:
-    """True for a real directory, not a link to one, that this user owns."""
+def is_own_dir(path: str, device=None) -> bool:
+    """True for a real directory, not a link to one, that this user owns. With
+    `device`, it must also be on that volume, so not a mount point."""
     try:
         info = os.lstat(path)
     except (OSError, ValueError):  # ValueError: a NUL or unencodable character
         return False
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and device in (None, info.st_dev))
+
+
+def one_volume(top: str, device: int, unlock: bool) -> bool:
+    """True when the directory `top` and every directory below it are on
+    `device`, so that no volume is mounted anywhere inside. Links are not
+    followed. Checked before a tree is deleted.
+
+    With `unlock`, a directory its owner cannot read, write or enter is given
+    those permissions on the way, as deleting it needs anyway. Without it, such
+    a directory is passed over. Any other doubt counts as False.
+    """
+    stack = [top]
+    while stack:
+        here = stack.pop()
+        try:
+            info = os.lstat(here)
+            if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
+                return False
+            if unlock and info.st_mode & 0o700 != 0o700:
+                os.chmod(here, 0o700)
+            with os.scandir(here) as entries:
+                stack.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
+        except PermissionError:
+            if unlock:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def subdirs(path: str) -> list:
@@ -96,7 +138,8 @@ def locate(path: str, root: str):
     """Where path sits below the temp directory `root`, as a list of names:
     [project, session, "scratchpad", ...]. None unless path is a scratchpad or
     inside one, and every folder from root down to path's parent is a real
-    directory this user owns. path itself is not examined and may be a link.
+    directory this user owns, on root's volume. path itself is not examined and
+    may be a link.
 
     Nothing is resolved with realpath, which would follow a link and then accept
     wherever it led. The root is found among path's own leading folders by
@@ -121,7 +164,7 @@ def locate(path: str, root: str):
         return None
     for name in below[:-1]:
         here = os.path.join(here, name)
-        if not is_own_dir(here):
+        if not is_own_dir(here, root_info.st_dev):
             return None
     return below
 
@@ -143,26 +186,6 @@ def identity(path, follow_symlinks: bool = True):
     return info.st_dev, info.st_ino
 
 
-def idle_scratchpads(root: str, keep, now: float):
-    """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except
-    the one whose identity is `keep`."""
-    if not is_own_dir(root):
-        return
-    for project in subdirs(root):
-        for session in subdirs(project):
-            path = os.path.join(session, "scratchpad")
-            if not is_own_dir(path):
-                continue
-            if keep and identity(path, follow_symlinks=False) == keep:
-                continue
-            try:
-                hours = (now - last_activity(path)) / 3600
-            except OSError:
-                continue
-            if hours >= MAX_IDLE_HOURS:
-                yield path, hours
-
-
 def remove_tree(top: str) -> None:
     """Delete the directory `top`, as far as permissions allow.
 
@@ -170,6 +193,8 @@ def remove_tree(top: str) -> None:
     holds, and an unreadable one cannot be listed. The handler makes such a
     directory writable and retries the delete; the second pass enters the ones
     the first could not list. Nothing outside `top` is changed.
+
+    The caller checks one_volume(top) first: this does not stop at a mount point.
     """
     def unlock(func, path, _exc) -> None:
         try:
@@ -188,18 +213,53 @@ def remove_tree(top: str) -> None:
         shutil.rmtree(top, **{_ON_ERROR: unlock})
 
 
-def sweep(keep, dry_run: bool) -> None:
-    for path, hours in idle_scratchpads(temp_root(), keep, time.time()):
-        if dry_run:
-            print("%5.0fh idle  %s" % (hours, path))
-            continue
-        remove_tree(path)
+def sweep_session(session: str, keep, device: int, now: float, dry_run: bool) -> None:
+    """Delete the session's scratchpad if it is idle, and what an earlier sweep
+    left of one. `keep` is the identity of the scratchpad never to delete."""
+    pad, swept = os.path.join(session, "scratchpad"), os.path.join(session, SWEPT)
+    hours = None
+    if is_own_dir(pad, device) and identity(pad, follow_symlinks=False) != keep:
+        hours = (now - last_activity(pad)) / 3600
+    idle = (hours is not None and hours >= MAX_IDLE_HOURS
+            and one_volume(pad, device, unlock=not dry_run))
+    leftover = is_own_dir(swept, device) and one_volume(swept, device, unlock=not dry_run)
+    if dry_run:
+        if leftover:
+            print(" unfinished  %s" % swept)
+        if idle:
+            print("%5.0fh idle  %s" % (hours, pad))
+        return
+    if leftover:
+        remove_tree(swept)
+    if idle and not os.path.lexists(swept):
+        os.rename(pad, swept)
+        remove_tree(swept)
+    if leftover or idle:
         try:
             # The desktop layout's s/<id>/ holds nothing else. A CLI session's
             # folder also holds task output, so this fails there and it stays.
-            os.rmdir(os.path.dirname(path))
+            os.rmdir(session)
         except OSError:
             pass
+
+
+def sweep(keep, dry_run: bool) -> None:
+    root = temp_root()
+    if not is_own_dir(root):
+        return
+    try:
+        device = os.lstat(root).st_dev
+    except OSError:
+        return
+    now = time.time()
+    for project in subdirs(root):
+        for session in subdirs(project):
+            try:
+                sweep_session(session, keep, device, now, dry_run)
+            except Exception:  # pylint: disable=broad-except
+                # Fail open, one session at a time: whatever went wrong here,
+                # this one stays for the next sweep and the rest are still done.
+                continue
 
 
 def clear(paths) -> int:
@@ -210,14 +270,21 @@ def clear(paths) -> int:
         below = locate(path, root) if path else None
         if not below or len(below) < 4:
             print("sweep-scratch: not deleting %r: it is not inside a Claude Code scratchpad "
-                  "under %s, it contains '..', or a folder on the way to it is a link. Ask "
-                  "the user before deleting it another way." % (path, root), file=sys.stderr)
+                  "under %s, it contains '..', or a folder on the way to it is a link or a "
+                  "mounted volume. Ask the user before deleting it another way."
+                  % (path, root), file=sys.stderr)
             status = 1
             continue
         # The target itself may be a link: it is then deleted as a link.
         target = os.path.abspath(path)
         try:
             if is_own_dir(target):
+                if not one_volume(target, os.lstat(root).st_dev, unlock=True):
+                    print("sweep-scratch: not deleting %s: a volume is mounted inside it, or "
+                          "part of it cannot be opened. Unmount the volume first." % path,
+                          file=sys.stderr)
+                    status = 1
+                    continue
                 remove_tree(target)
             else:
                 os.unlink(target)

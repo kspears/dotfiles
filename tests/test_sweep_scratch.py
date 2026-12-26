@@ -1,4 +1,5 @@
 """Behavior tests for dot_claude/hooks/executable_sweep-scratch.py."""
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +10,27 @@ import unittest
 from hookrun import HOOKS_DIR, run_hook
 
 HOUR = 3600
+SCRIPT = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
+
+# Runs the hook as __main__ with os.lstat doctored, since a test cannot mount a
+# volume: FAKE_MOUNT is reported as being on another device, as a mount point
+# is, and FAKE_BROKEN, once it exists, raises an error that is not an OSError.
+DOCTORED = """
+import os, runpy, sys, types
+mount, broken, real = os.environ.get("FAKE_MOUNT"), os.environ.get("FAKE_BROKEN"), os.lstat
+def lstat(path, *args, **kwargs):
+    if path == broken:
+        real(path)                  # FileNotFoundError until it exists
+        raise RuntimeError("doctored")
+    info = real(path, *args, **kwargs)
+    if path != mount:
+        return info
+    return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_ino=info.st_ino,
+                                 st_mtime=info.st_mtime, st_dev=info.st_dev + 1)
+os.lstat = lstat
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 class ScratchTestCase(unittest.TestCase):
@@ -45,10 +67,16 @@ class ScratchTestCase(unittest.TestCase):
         os.utime(scratchpad, (when, when))
 
     def cli(self, *args, cwd=None) -> subprocess.CompletedProcess:
-        script = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
-        return subprocess.run([sys.executable, "-B", script, *args], stdin=subprocess.DEVNULL,
+        return subprocess.run([sys.executable, "-B", SCRIPT, *args], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, env={**os.environ, **self.env},
                               cwd=cwd, timeout=30, check=False)
+
+    def doctored(self, *args, payload=None, **fakes) -> subprocess.CompletedProcess:
+        """Run the hook (payload) or the command (args) with FAKE_MOUNT / FAKE_BROKEN set."""
+        env = {**os.environ, **self.env, **{"FAKE_" + k.upper(): v for k, v in fakes.items()}}
+        return subprocess.run([sys.executable, "-B", "-c", DOCTORED, SCRIPT, *args],
+                              input=json.dumps(payload) if payload else "", capture_output=True,
+                              text=True, env=env, timeout=30, check=False)
 
     def run_event(self, event="SessionStart", own=None):
         payload = {"hook_event_name": event, "session_id": "s", "cwd": self.base}
@@ -330,6 +358,93 @@ class SweepScratchTest(ScratchTestCase):
             self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), repr(own))
         self.assertFalse(os.path.exists(idle))
 
+    def test_what_a_killed_sweep_left_is_finished_by_the_next(self):
+        gone = os.path.join(self.root, "s", "111")
+        os.makedirs(os.path.join(gone, "scratchpad.swept", "clone", "src"))
+        kept = self.scratchpad("-Users-me-proj", "uuid-1", idle_hours=1)
+        os.makedirs(os.path.join(os.path.dirname(kept), "scratchpad.swept", "half"))
+        for event in ("Stop", "UserPromptSubmit"):
+            self.run_event(event)
+            self.assertTrue(os.path.isdir(os.path.join(gone, "scratchpad.swept")))
+        self.run_event()
+        self.assertFalse(os.path.exists(gone))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(kept), "scratchpad.swept")))
+        self.assertTrue(os.path.isfile(os.path.join(kept, "clone", "big.bin")))
+
+    def test_leftover_and_idle_scratchpad_go_in_one_sweep(self):
+        pad = self.scratchpad("s", "111", idle_hours=72)
+        os.makedirs(os.path.join(os.path.dirname(pad), "scratchpad.swept", "half"))
+        self.run_event()
+        self.assertFalse(os.path.exists(os.path.dirname(pad)))
+
+    def test_leftover_that_is_a_link_is_not_followed(self):
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(os.path.join(outside, "keep"))
+        os.makedirs(os.path.join(self.root, "s", "111"))
+        link = os.path.join(self.root, "s", "111", "scratchpad.swept")
+        os.symlink(outside, link)
+        self.run_event()
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(os.path.isdir(os.path.join(outside, "keep")))
+
+    def test_session_never_sees_a_half_deleted_scratchpad(self):
+        # The rename comes first: with deletion blocked, the scratchpad is whole or absent.
+        pad = self.scratchpad("s", "111", files=("locked/a.txt",), idle_hours=72)
+        res = self.doctored(payload={"hook_event_name": "SessionStart"},
+                            broken=os.path.join(os.path.dirname(pad), "scratchpad.swept"))
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertFalse(os.path.exists(pad))
+        swept = os.path.join(os.path.dirname(pad), "scratchpad.swept")
+        self.assertTrue(os.path.isfile(os.path.join(swept, "locked", "a.txt")))
+        self.run_event()
+        self.assertFalse(os.path.exists(os.path.dirname(pad)))
+
+    def test_deeply_locked_folders_go_in_one_sweep(self):
+        pad = self.scratchpad("s", "111", files=("a/b/c/d/x.txt",))
+        for rel in ("a/b/c/d", "a/b/c", "a/b", "a"):
+            os.chmod(os.path.join(pad, rel), 0)
+        self.age(pad, 72)
+        self.run_event()
+        self.assertFalse(os.path.exists(pad))
+
+    def test_scratchpad_holding_a_mounted_volume_is_left_whole(self):
+        pad = self.scratchpad("s", "111", files=("build/out/vol/keep.txt", "clone/a.txt"),
+                              idle_hours=72)
+        other = self.scratchpad("s", "222", idle_hours=72)
+        payload = {"hook_event_name": "SessionStart"}
+        for mount in (os.path.join(pad, "build", "out", "vol"), pad):
+            res = self.doctored(payload=payload, mount=mount)
+            self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), mount)
+            self.assertTrue(os.path.isfile(os.path.join(pad, "build", "out", "vol", "keep.txt")), mount)
+            self.assertTrue(os.path.isfile(os.path.join(pad, "clone", "a.txt")), mount)
+        self.assertFalse(os.path.exists(other))
+        res = self.doctored("--dry-run", mount=os.path.join(pad, "build", "out", "vol"))
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.run_event()                    # and without the mount it is swept as usual
+        self.assertFalse(os.path.exists(pad))
+
+    def test_one_broken_session_does_not_stop_the_sweep(self):
+        first = self.scratchpad("s", "111", idle_hours=72)
+        last = self.scratchpad("s", "333", idle_hours=72)
+        broken = self.scratchpad("s", "222", idle_hours=72)
+        res = self.doctored(payload={"hook_event_name": "SessionStart"}, broken=broken)
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertTrue(os.path.isdir(broken))
+        self.assertFalse(os.path.exists(first))
+        self.assertFalse(os.path.exists(last))
+
+    def test_dry_run_lists_leftovers_and_changes_nothing(self):
+        pad = self.scratchpad("s", "111", files=("locked/a.txt",))
+        os.chmod(os.path.join(pad, "locked"), 0)
+        self.age(pad, 30)
+        swept = os.path.join(self.root, "s", "222", "scratchpad.swept")
+        os.makedirs(swept)
+        res = self.cli("--dry-run")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertEqual(res.stdout, "   30h idle  %s\n unfinished  %s\n" % (pad, swept))
+        self.assertEqual(os.stat(os.path.join(pad, "locked")).st_mode & 0o777, 0)
+        self.assertTrue(os.path.isdir(swept))
+
     def test_dry_run_lists_and_deletes_nothing(self):
         idle = self.scratchpad("s", "111", idle_hours=30)
         fresh = self.scratchpad("s", "222", idle_hours=1)
@@ -456,6 +571,27 @@ class ClearTest(ScratchTestCase):
         os.makedirs(dashed)
         self.assertCleared(self.cli("--clear", "./-odd", cwd=self.pad))
         self.assertFalse(os.path.exists(dashed))
+
+    def test_mounted_volume_is_refused(self):
+        vol = os.path.join(self.pad, "clone", "src")
+        clone = os.path.join(self.pad, "clone")
+        for path in (clone, vol):
+            with self.subTest(path=path):
+                res = self.doctored("--clear", path, mount=vol)
+                self.assertEqual((res.returncode, res.stdout), (1, ""))
+                self.assertIn("a volume is mounted inside it", res.stderr)
+        self.assertRefused(self.doctored("--clear", os.path.join(vol, "a.go"), mount=vol))
+        self.assertTrue(os.path.isfile(os.path.join(vol, "a.go")))
+        self.assertCleared(self.doctored("--clear", os.path.join(self.pad, "one.txt"), mount=vol))
+        self.assertFalse(os.path.exists(os.path.join(self.pad, "one.txt")))
+
+    def test_deeply_locked_folders_are_deleted_in_one_run(self):
+        deep = os.path.join(self.pad, "a", "b", "c", "d")
+        os.makedirs(deep)
+        for rel in ("a/b/c/d", "a/b/c", "a/b", "a"):
+            os.chmod(os.path.join(self.pad, rel), 0)
+        self.assertCleared(self.cli("--clear", os.path.join(self.pad, "a")))
+        self.assertFalse(os.path.exists(os.path.join(self.pad, "a")))
 
     def test_empty_argument_does_not_mean_the_current_folder(self):
         clone = os.path.join(self.pad, "clone")
