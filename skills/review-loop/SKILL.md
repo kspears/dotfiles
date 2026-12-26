@@ -6,12 +6,11 @@ description: Review, prove, and hand over finished work - pick the review level,
 # Review Loop
 
 The user decides from evidence that the result meets the criteria set at the start, not by reading the
-diff. The global rules say what needs the user's approval. Nothing here overrides them: one-way doors,
-deleting files, public interfaces, and repositories the user does not own still mean asking first,
-including for a review fix.
+diff. The global rules' Approval Gates say what needs the user's approval. Nothing here overrides them: a
+gated action still means asking first, including for a review fix.
 
-Work in this order: level, proof, reviews, fixes and rechecks, then the PR and the hand-over. Never open
-the PR before the level's proof and reviews are done.
+Work in this order: level, proof, reviews, fixes and rechecks, the PR, the merge and deploy where the
+gates allow them, then the hand-over. Never open the PR before the level's proof and reviews are done.
 
 ## 1. Pick the level
 
@@ -26,7 +25,9 @@ what it did live.
   needs a plan or dry run that shows no destroy or replace; other config needs a validator or dry run
   where one exists. Reread the diff, check statements about how something works against the code, check
   instruction files for conflicts with existing rules, and run the repository's checks. No review
-  agents and no separate proof.
+  agents and no separate proof, with one exception: to merge a Quick change without asking, unless it
+  is only docs, comments, or assets that trigger no deploy, first have one independent reviewer at low
+  effort confirm that Quick is the right level.
 - **Standard** (the default, and the lowest level for any other change to code or scripts): features,
   bug fixes, refactors, dependency upgrades, copy the public reads, and runbooks whose steps touch live
   systems or data. Proof, then two independent reviews in parallel, one focused on correctness at
@@ -85,7 +86,8 @@ the same diff.
 - Run `/simplify` only when the diff adds a lot of new code or a new abstraction. Run it, and commit its
   edits, before the proof and the reviews. When the session runs above Opus, have an Opus subagent run
   it, since its own agents may run on the session's model.
-- **Quick**: no subagents, `/code-review`, or `/simplify`.
+- **Quick**: no subagents, `/code-review`, or `/simplify`, apart from the reviewer that confirms the
+  level before a merge without asking (section 1). It reads the diff by hand.
 - **Standard**: run the proof yourself, then send the evidence to two reviewers in parallel and triage
   their findings together. One focuses on correctness and is told to run
   `/code-review medium <PR base>...HEAD` as part of its review. The other reads the diff by hand for
@@ -107,7 +109,7 @@ the same diff.
 
 Give each review, and the proof at Deep, to a fresh agent or session with the same inputs. If you cannot
 start one, do the review yourself, do not call it independent, and mark the independent review as not done
-in the hand-over.
+in the hand-over. Without an independent review, do not merge without asking.
 
 ## 4. Triage the findings
 
@@ -117,9 +119,12 @@ raised it, into one of three outcomes:
 
 - **Fix**: mechanical and reversible. Apply it without mention.
 - **Note**: applied, but a reviewer would want to know. One line in the PR description.
-- **Escalate**: anything the "Ask for direction" rule under Autonomy and Decisions covers, a security or
-  privacy tradeoff accepted rather than fixed, anything that could not be verified, and every correctness,
-  security, privacy, data-loss, criteria, or plan-deviation finding you would reject or only partly apply.
+- **Escalate**: a choice that materially affects product behavior, public interfaces, compatibility,
+  security or privacy, data-loss risk, cost above the global rules' limit, or architecture that would be
+  expensive to reverse; a security or privacy tradeoff accepted rather than fixed; anything that could not
+  be verified; and every correctness, security, privacy, data-loss, criteria, or plan-deviation finding you
+  would reject or only partly apply. The same holds for such a choice made while building, before any
+  review. An escalation holds the merge, not the work: take the option you would recommend and carry on.
 
 Never drop a finding silently. The author does not get the last word on a finding of those kinds against its
 own work: rejecting one is an escalation. List every other declined finding, with the reason, under the PR's
@@ -161,11 +166,36 @@ Follow the global rules for PR descriptions, with these parts in this order afte
    result, before and after, or a screenshot), marked met, not met, or needs the user. Never mark one met from
    reading the code alone if it could have been run. For one that needs the user's eyes, account, or device,
    give the exact steps.
+4. `## Decisions made`: one line for each reversible choice taken without asking that a reviewer would
+   want to know about. Leave the section out when there are none.
 
 The evidence section lists what was run and what was not. Keep the quoted request out of the PR, and leave
 private details (names, customer data, incidents, hosts, secrets) out of its criteria and evidence.
 
-## 7. Hand over
+## 7. Merge and deploy
 
-Tell the user, in this order: what is open or needs their decision, the criteria table under the quoted request,
-the number of rounds, one line on each finding declined, and anything left out of the PR for privacy.
+Merge without asking only when every one of these holds. Otherwise stop at the PR and name the condition
+that held it.
+
+- The global rules allow merging without asking, and the repository is one the user owns.
+- An independent reviewer has confirmed the level is Quick or Standard. Your own choice of level does not
+  count, and a Deep change always waits for the user. The one exception is a change of only docs, comments,
+  or assets that trigger no deploy.
+- No correctness, security, or criteria problem is open, and the commits on the PR are the ones that were
+  proved and reviewed.
+- CI is green on the PR's last commit.
+- `## Needs your call` reads `Nothing.`
+
+Then run `gh pr merge <number> --squash --delete-branch`. If the merge itself deploys, the deploy must be
+allowed too.
+
+Deploy after the merge only when the global rules allow it: the tool's preview shows what will change live
+and shows no destroy or replace, and the PR gives a rollback that restores data and state. Run the check the
+PR names for after the deploy. If it fails, roll back and report. Add what was merged, what was deployed, and
+the result of that check to the criteria table.
+
+## 8. Hand over
+
+Tell the user, in this order: what is open or needs their decision, what was merged and deployed, the criteria
+table under the quoted request, the number of rounds, one line on each finding declined, and anything left out
+of the PR for privacy.
