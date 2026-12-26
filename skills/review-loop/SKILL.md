@@ -64,6 +64,25 @@ clean-context agent runs the proof instead of you (section 3 says how).
 - Cover every criterion, and report any deviation from the plan or spec.
 - Proof is done when everything that can safely run before the merge has run.
 
+### Keep scratch small
+
+Proof and review runs leave clones, build output, and dependency folders in the session's scratch or
+temp directory, and a day of them can fill the disk.
+
+- To compare versions, reuse one checkout: switch it, or add one `git worktree add --detach` and
+  take it away with `git worktree remove` when the proof is done (`--force` if build output is
+  left in it). A worktree left on a named branch keeps that branch locked after its folder is
+  swept, until `git worktree prune`. Do not clone again for each run or each round.
+- Once the criteria table holds the evidence from a round, delete the clones, build output, and
+  dependency folders this work created in scratch. Keep the small files the hand-over cites, such as
+  logs and screenshots.
+- In Claude Code, delete them with `~/.claude/hooks/sweep-scratch.py --clear <path>...`. It deletes
+  only inside a Claude Code scratchpad and refuses any other path, so it needs no confirmation.
+- Anywhere else, files you created yourself in the session's own scratch or temp directory need no
+  confirmation, but `rm -rf` still needs approval.
+- Delete only what this work created. Never clear another session's scratch.
+- Tell every agent you start to do the same before it reports.
+
 ## 3. Get independent reviews
 
 An independent review is done by an agent that did not write the change and has not seen the
@@ -206,6 +225,8 @@ gone live since. Add what was merged, what was deployed, and the result of that 
 table.
 
 ## 8. Hand over
+
+First clear scratch as section 2 says, so nothing but the cited evidence is left behind.
 
 Tell the user, in this order: what is open or needs their decision, what was merged and deployed, the
 decisions made without asking, the criteria table under the quoted request, the number of rounds, one line on

@@ -122,7 +122,8 @@
 ## Safety
 
 {{ if eq .machine "work" -}}
-- Never delete files without confirming first.
+- Never delete files without confirming first. The one exception is files you created yourself in
+  the session's own scratch or temp directory.
 - Never run destructive commands (`rm -rf`, `DROP TABLE`, `git push --force`) without explicit
   approval.
 - Do not overwrite user data or database files without confirmation.

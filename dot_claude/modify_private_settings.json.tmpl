@@ -31,12 +31,19 @@ def command(name):
     return {"type": "command", "command": HOOK + "/" + name}
 
 
+def background(name):
+    """A hook the session never waits for: its exit code and plain output are ignored."""
+    return {**command(name), "async": True}
+
+
 def agent_status(state):
     return {"type": "command", "command": "~/.local/bin/agent-tab-status " + state + " claude"}
 
 
-# Security hooks run everywhere. The plan-review gate and the hygiene check are
-# home-only: the plan marker workflow is gated to non-work in CLAUDE.md.
+# Security hooks and the scratch sweep run everywhere. The plan-review gate and the
+# hygiene check are home-only: the plan marker workflow is gated to non-work in
+# CLAUDE.md. sweep-scratch.py deletes idle scratchpads on SessionStart; on the other
+# two events it only marks this session's scratchpad as in use.
 hooks = {
     "PreToolUse": [
         {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), command("git-safety.py")]},
@@ -47,13 +54,14 @@ hooks = {
     "PostToolUse": [
         {"matcher": "Bash|Read|Grep", "hooks": [command("redact-secrets.py")]},
     ],
-    "Stop": [{"hooks": [agent_status("waiting")]}],
+    "SessionStart": [{"hooks": [background("sweep-scratch.py")]}],
+    "Stop": [{"hooks": [agent_status("waiting"), background("sweep-scratch.py")]}],
     "Notification": [{"hooks": [agent_status("waiting")]}],
-    "UserPromptSubmit": [{"hooks": [agent_status("busy")]}],
+    "UserPromptSubmit": [{"hooks": [agent_status("busy"), background("sweep-scratch.py")]}],
 }
 
 {{ if ne .machine "work" -}}
-hooks["SessionStart"] = [{"matcher": "startup", "hooks": [command("rules-hygiene.sh")]}]
+hooks["SessionStart"].append({"matcher": "startup", "hooks": [command("rules-hygiene.sh")]})
 hooks["PreToolUse"].append({"matcher": "ExitPlanMode", "hooks": [command("plan-review-gate.py")]})
 {{ end -}}
 
