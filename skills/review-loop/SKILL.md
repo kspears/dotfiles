@@ -62,6 +62,20 @@ clean-context agent runs the proof instead of you (section 3 says how).
 - Cover every criterion, and report any deviation from the plan or spec.
 - Proof is done when everything that can safely run before the merge has run.
 
+### Keep scratch small
+
+Proof and review runs leave clones, build output, and dependency folders in the session's scratch or
+temp directory, and a day of them can fill the disk.
+
+- To compare versions, reuse one checkout: switch it, or add one `git worktree`. Do not clone again
+  for each run or each round.
+- Once the criteria table holds the evidence from a round, delete the clones, build output, and
+  dependency folders this work created in scratch. Keep the small files the hand-over cites, such as
+  logs and screenshots.
+- Tell every agent you start to do the same before it reports.
+- Delete only inside the session's own scratch directory, and only what this work created there. The
+  global rules allow that without asking; they still cover every other deletion.
+
 ## 3. Get independent reviews
 
 An independent review is done by an agent that did not write the change and has not seen the
@@ -166,6 +180,8 @@ The evidence section lists what was run and what was not. Keep the quoted reques
 private details (names, customer data, incidents, hosts, secrets) out of its criteria and evidence.
 
 ## 7. Hand over
+
+First clear scratch as section 2 says, so nothing but the cited evidence is left behind.
 
 Tell the user, in this order: what is open or needs their decision, the criteria table under the quoted request,
 the number of rounds, one line on each finding declined, and anything left out of the PR for privacy.
