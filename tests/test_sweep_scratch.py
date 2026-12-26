@@ -261,7 +261,7 @@ class SweepScratchTest(ScratchTestCase):
         self.assertTrue(os.path.isfile(os.path.join(other, "sub", "a.txt")))
 
     def test_unclean_spelling_of_own_scratchpad_still_counts(self):
-        for tail in ("/", "/.", "/clone/.."):
+        for tail in ("/", "/.", "//./"):
             own = self.scratchpad("s", "111", idle_hours=72)
             other = self.scratchpad("s", "222", idle_hours=72)
             self.run_event(own=own + tail)
@@ -286,7 +286,7 @@ class SweepScratchTest(ScratchTestCase):
 
     def test_unusable_scratchpad_path_in_the_payload_is_silent(self):
         idle = self.scratchpad("s", "111", idle_hours=72)
-        for own in ("bad\x00path", "bad\udcffpath", 5, ["x"], None):
+        for own in ("bad\x00path", "bad\udcffpath", "relative/s/1/scratchpad", "", 5, ["x"], None):
             payload = {"hook_event_name": "SessionStart", "scratchpad_dir": own}
             res = run_hook("sweep-scratch.py", payload, env=self.env)
             self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), repr(own))
@@ -374,6 +374,8 @@ class ClearTest(ScratchTestCase):
             os.path.dirname(self.pad),                  # its session folder
             self.root,
             os.path.join(self.pad, "..", "tasks", "out"),      # climbs out
+            os.path.join(self.pad, "clone", "..", "one.txt"),  # ".." is never read as text
+            os.path.join(self.pad, "exit", "..", "one.txt"),
             os.path.join(self.pad, "exit", "clone"),           # leaves through a link
             self.base,
             "",
@@ -381,7 +383,8 @@ class ClearTest(ScratchTestCase):
         for path in refused:
             with self.subTest(path=path):
                 self.assertRefused(self.cli("--clear", path))
-        for path in (outside, tasks, deep, os.path.join(self.pad, "clone", "src", "a.go")):
+        for path in (outside, tasks, deep, os.path.join(self.pad, "clone", "src", "a.go"),
+                     os.path.join(self.pad, "one.txt")):
             self.assertTrue(os.path.exists(path), path)
 
     def test_links_between_sessions_are_refused(self):
@@ -410,6 +413,12 @@ class ClearTest(ScratchTestCase):
         self.assertCleared(self.cli("--clear", os.path.join(alias, rel)))
         self.assertFalse(os.path.exists(os.path.join(self.pad, "clone")))
 
+    def test_a_name_that_starts_with_a_dash_can_be_written_with_a_dot(self):
+        dashed = os.path.join(self.pad, "-odd")
+        os.makedirs(dashed)
+        self.assertCleared(self.cli("--clear", "./-odd", cwd=self.pad))
+        self.assertFalse(os.path.exists(dashed))
+
     def test_empty_argument_does_not_mean_the_current_folder(self):
         clone = os.path.join(self.pad, "clone")
         self.assertRefused(self.cli("--clear", "", cwd=clone))
@@ -418,7 +427,8 @@ class ClearTest(ScratchTestCase):
     def test_a_flag_after_clear_deletes_nothing(self):
         one = os.path.join(self.pad, "one.txt")
         for args in (("--clear", one, "--dry-run"), ("--clear", "--dry-run", one),
-                     ("--clear", one, "--clear")):
+                     ("--clear", one, "--clear"), ("--clear", one, "--dryrun"),
+                     ("--clear", "-n", one), ("--clear", one, "-")):
             res = self.cli(*args)
             self.assertNotEqual(res.returncode, 0, args)
             self.assertIn("usage:", res.stderr)

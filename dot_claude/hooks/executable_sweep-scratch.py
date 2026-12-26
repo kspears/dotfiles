@@ -22,8 +22,8 @@ longer, or a single turn that runs longer and writes only deep inside a
 subfolder, loses its scratchpad: Claude Code already tells sessions that routine
 cleanup may clear it.
 
-`scratchpad_dir` is cleaned once (made absolute, with "..", "." and a trailing
-"/" removed as text) and only that copy is used. A scratchpad it names through a
+`scratchpad_dir` is cleaned once ("." and extra or trailing "/" removed) and only
+that copy is used. A scratchpad it names through a
 link is not touched, since that would change a folder the link chose. The
 session's own sweep still leaves it alone, because skipping a delete is always
 safe; other sessions judge it by its file times.
@@ -32,7 +32,8 @@ A sweep deletes only directories named `scratchpad`, owned by this user, exactly
 two directories below the temp directory. Every folder from the temp directory
 down must be a real directory: no symlink is followed at any level, by the
 sweep, the heartbeat or --clear. Links above the temp directory, such as macOS's
-/tmp, are the system's and are allowed.
+/tmp, are the system's and are allowed. A path containing ".." is refused: read
+as text it can name a different folder from the one the system would open.
 
 As a command, for a person or an agent:
 
@@ -96,10 +97,11 @@ def locate(path: str, root: str):
 
     Nothing is resolved with realpath, which would follow a link and then accept
     wherever it led. The root is found among path's own leading folders by
-    identity, so /tmp and /private/tmp spellings both work.
+    identity, so /tmp and /private/tmp spellings both work. A path with ".." in
+    it is refused, since abspath drops "link/.." without asking where link leads.
     """
     try:
-        if not is_own_dir(root):
+        if os.pardir in path.split(os.sep) or not is_own_dir(root):
             return None
         root_info = os.lstat(root)
         names = os.path.abspath(path).split(os.sep)
@@ -122,11 +124,11 @@ def locate(path: str, root: str):
 
 
 def last_activity(scratchpad: str) -> float:
-    newest = os.lstat(scratchpad).st_mtime
+    """Newest mtime of the scratchpad and its direct children. The folder's own
+    time is read last, so a heartbeat that lands during the scan still counts."""
     with os.scandir(scratchpad) as entries:
-        for entry in entries:
-            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
-    return newest
+        newest = max((e.stat(follow_symlinks=False).st_mtime for e in entries), default=0.0)
+    return max(newest, os.lstat(scratchpad).st_mtime)
 
 
 def same_place(a: str, b: str) -> bool:
@@ -206,8 +208,8 @@ def clear(paths) -> int:
         below = locate(path, root) if path else None
         if not below or len(below) < 4:
             print("sweep-scratch: not deleting %r: it is not inside a Claude Code scratchpad "
-                  "under %s, or a folder on the way to it is a link. Ask the user before "
-                  "deleting it another way." % (path, root), file=sys.stderr)
+                  "under %s, it contains '..', or a folder on the way to it is a link. Ask "
+                  "the user before deleting it another way." % (path, root), file=sys.stderr)
             status = 1
             continue
         # The target itself may be a link: it is then deleted as a link.
@@ -233,9 +235,10 @@ def clear(paths) -> int:
 def main() -> None:
     args = sys.argv[1:]
     if args[:1] == ["--clear"]:
-        # A flag after --clear is a mistake, not a path to delete.
-        if len(args) < 2 or "--dry-run" in args or args.count("--clear") > 1:
-            sys.exit("usage: sweep-scratch.py --clear PATH...")
+        # A flag after --clear is a mistake, not a path: nothing is deleted.
+        if len(args) < 2 or any(arg.startswith("-") for arg in args[1:]):
+            sys.exit("usage: sweep-scratch.py --clear PATH...   "
+                     "(write a name that starts with '-' as ./-name)")
         sys.exit(clear(args[1:]))
     if args == ["--dry-run"]:
         sweep(None, dry_run=True)
@@ -247,7 +250,7 @@ def main() -> None:
     own = payload.get("scratchpad_dir")
     # One spelling for every use below. The raw one can reach through a link
     # ("link/..", a trailing "/") that checks made on a cleaned copy never see.
-    own = os.path.abspath(own) if own and isinstance(own, str) else None
+    own = os.path.abspath(own) if isinstance(own, str) and os.path.isabs(own) else None
     if own and is_own_dir(own) and len(locate(own, temp_root()) or ()) == 3:
         try:
             os.utime(own, follow_symlinks=False)
