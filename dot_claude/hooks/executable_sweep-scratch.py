@@ -27,9 +27,10 @@ that copy is used. A scratchpad it names through a
 link is not touched, since that would change a folder the link chose.
 
 Separately, a sweep asks the system once, before it deletes anything, which
-folder `scratchpad_dir` opens, links and ".." followed, and never deletes that
-folder. Skipping a delete is always safe, so this check can afford to follow
-links; other sessions judge that scratchpad by its file times.
+folder `scratchpad_dir` opens, links and ".." followed, and deletes neither that
+folder nor anything that holds it. Skipping a delete is always safe, so this
+check can afford to follow links; other sessions judge that scratchpad by its
+file times.
 
 A sweep deletes only directories named `scratchpad`, owned by this user, exactly
 two directories below the temp directory. Every folder from the temp directory
@@ -39,13 +40,16 @@ sweep, the heartbeat or --clear. Links above the temp directory, such as macOS's
 as text it can name a different folder from the one the system would open.
 
 Nothing is deleted on another volume. A tree that holds a mount point, such as
-an attached disk image, is left alone whole, by the sweep and by --clear:
-deleting a tree does not stop at a mount point by itself.
+an attached disk image, loses none of its files, to the sweep or to --clear:
+deleting a tree does not stop at a mount point by itself. Looking for one can
+leave a folder that its owner could not open readable, and nothing else changed.
 
-An idle scratchpad is first renamed to `scratchpad.swept` and then deleted. Its
-session, if it wakes, finds the scratchpad gone and not half deleted, and a
-sweep that is killed part way, as happens to a background hook when a headless
-run ends, is finished by the next one.
+An idle scratchpad is first renamed to `scratchpad.swept.<time>` and then
+deleted. Its session, if it wakes, finds the scratchpad gone and not half
+deleted, and a sweep that is killed part way, as happens to a background hook
+when a headless run ends, is finished by the next one. What cannot be deleted
+stays under that name and is tried again by every sweep; it does not hold up
+the session's later scratchpads.
 
 As a command, for a person or an agent:
 
@@ -71,7 +75,8 @@ from _hookio import EMPTY, read_payload  # noqa: E402
 
 MAX_IDLE_HOURS = 24
 
-# What an idle scratchpad is renamed to, in its session folder, before deletion.
+# An idle scratchpad is renamed to this plus ".<time>", in its session folder,
+# before it is deleted.
 SWEPT = "scratchpad.swept"
 
 # shutil.rmtree's error-handler argument was renamed in Python 3.12.
@@ -102,27 +107,33 @@ def one_volume(top: str, device: int, unlock: bool) -> bool:
     `device`, so that no volume is mounted anywhere inside. Links are not
     followed. Checked before a tree is deleted.
 
-    With `unlock`, a directory its owner cannot read, write or enter is given
-    those permissions on the way, as deleting it needs anyway. Without it, such
-    a directory is passed over. Any other doubt counts as False.
+    The walk goes by directory descriptor, so a path too long to name is no
+    obstacle. With `unlock`, a directory its owner cannot list or enter is
+    opened up on the way, as deleting it needs anyway, and anything that still
+    cannot be examined counts as False. Without it, the walk changes nothing
+    and passes over what it cannot open.
     """
-    stack = [top]
-    while stack:
-        here = stack.pop()
-        try:
-            info = os.lstat(here)
-            if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
-                return False
-            if unlock and info.st_mode & 0o700 != 0o700:
-                os.chmod(here, 0o700)
-            with os.scandir(here) as entries:
-                stack.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
-        except PermissionError:
-            if unlock:
-                return False
-        except OSError:
+    def checked(info, path, dir_fd=None) -> bool:
+        """False for a link (nothing to walk). Raises LookupError off-volume."""
+        if not stat.S_ISDIR(info.st_mode):
             return False
-    return True
+        if info.st_dev != device:
+            raise LookupError(path)
+        if unlock and info.st_mode & 0o500 != 0o500:
+            os.chmod(path, 0o700, dir_fd=dir_fd)
+        return True
+
+    failed = []
+    try:
+        if not checked(os.lstat(top), top):
+            return False
+        for _, dirnames, _, here in os.fwalk(top, onerror=failed.append):
+            for name in dirnames:
+                checked(os.stat(name, dir_fd=here, follow_symlinks=False), name, here)
+    except (OSError, LookupError, RecursionError):
+        return False
+    # os.fwalk reports a directory it could not open and carries on without it.
+    return not any(unlock or not isinstance(err, PermissionError) for err in failed)
 
 
 def subdirs(path: str) -> list:
@@ -186,6 +197,24 @@ def identity(path, follow_symlinks: bool = True):
     return info.st_dev, info.st_ino
 
 
+def opened(path: str) -> set:
+    """Identities of the folder the system opens for path, links and ".."
+    followed, and of every folder above it. A sweep deletes none of them."""
+    try:
+        here = os.path.realpath(path)
+    except (OSError, ValueError):
+        return set()
+    found = set()
+    while True:
+        found.add(identity(here))
+        parent = os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    found.discard(None)
+    return found
+
+
 def remove_tree(top: str) -> None:
     """Delete the directory `top`, as far as permissions allow.
 
@@ -213,37 +242,52 @@ def remove_tree(top: str) -> None:
         shutil.rmtree(top, **{_ON_ERROR: unlock})
 
 
-def sweep_session(session: str, keep, device: int, now: float, dry_run: bool) -> None:
-    """Delete the session's scratchpad if it is idle, and what an earlier sweep
-    left of one. `keep` is the identity of the scratchpad never to delete."""
-    pad, swept = os.path.join(session, "scratchpad"), os.path.join(session, SWEPT)
-    hours = None
-    if is_own_dir(pad, device) and identity(pad, follow_symlinks=False) != keep:
-        hours = (now - last_activity(pad)) / 3600
-    idle = (hours is not None and hours >= MAX_IDLE_HOURS
-            and one_volume(pad, device, unlock=not dry_run))
-    leftover = is_own_dir(swept, device) and one_volume(swept, device, unlock=not dry_run)
-    if dry_run:
-        if leftover:
+def finish_leftovers(session: str, keep, device: int, dry_run: bool) -> bool:
+    """Delete what earlier sweeps renamed in this session folder and did not
+    finish deleting. True if anything was deleted."""
+    deleted = False
+    for swept in subdirs(session):
+        if not os.path.basename(swept).startswith(SWEPT):
+            continue
+        if identity(swept, follow_symlinks=False) in keep:
+            continue
+        if not is_own_dir(swept, device) or not one_volume(swept, device, unlock=not dry_run):
+            continue
+        if dry_run:
             print(" unfinished  %s" % swept)
-        if idle:
-            print("%5.0fh idle  %s" % (hours, pad))
-        return
-    if leftover:
+            continue
         remove_tree(swept)
-    if idle and not os.path.lexists(swept):
-        os.rename(pad, swept)
-        remove_tree(swept)
-    if leftover or idle:
-        try:
-            # The desktop layout's s/<id>/ holds nothing else. A CLI session's
-            # folder also holds task output, so this fails there and it stays.
-            os.rmdir(session)
-        except OSError:
-            pass
+        deleted = True
+    return deleted
+
+
+def sweep_scratchpad(session: str, keep, device: int, dry_run: bool) -> bool:
+    """Delete the session's scratchpad if it is idle. True if it was deleted."""
+    pad = os.path.join(session, "scratchpad")
+
+    def idle_hours() -> float:
+        return (time.time() - last_activity(pad)) / 3600
+
+    if not is_own_dir(pad, device) or identity(pad, follow_symlinks=False) in keep:
+        return False
+    hours = idle_hours()
+    if hours < MAX_IDLE_HOURS or not one_volume(pad, device, unlock=not dry_run):
+        return False
+    if dry_run:
+        print("%5.0fh idle  %s" % (hours, pad))
+        return False
+    # Looked at again: the walk above takes a while on a big tree, and the
+    # session may have had a turn meanwhile.
+    if idle_hours() < MAX_IDLE_HOURS:
+        return False
+    swept = "%s.%d" % (os.path.join(session, SWEPT), time.time_ns())
+    os.rename(pad, swept)
+    remove_tree(swept)
+    return True
 
 
 def sweep(keep, dry_run: bool) -> None:
+    """`keep` holds the identities of the folders never to delete."""
     root = temp_root()
     if not is_own_dir(root):
         return
@@ -251,15 +295,24 @@ def sweep(keep, dry_run: bool) -> None:
         device = os.lstat(root).st_dev
     except OSError:
         return
-    now = time.time()
     for project in subdirs(root):
         for session in subdirs(project):
-            try:
-                sweep_session(session, keep, device, now, dry_run)
-            except Exception:  # pylint: disable=broad-except
-                # Fail open, one session at a time: whatever went wrong here,
-                # this one stays for the next sweep and the rest are still done.
-                continue
+            deleted = False
+            for step in (finish_leftovers, sweep_scratchpad):
+                try:
+                    deleted = step(session, keep, device, dry_run) or deleted
+                except Exception:  # pylint: disable=broad-except
+                    # Fail open, one step at a time: whatever went wrong, this
+                    # one stays for the next sweep and the rest are still done.
+                    continue
+            if deleted:
+                try:
+                    # The desktop layout's s/<id>/ holds nothing else. A CLI
+                    # session's folder also holds task output, so this fails
+                    # there and it stays.
+                    os.rmdir(session)
+                except OSError:
+                    pass
 
 
 def clear(paths) -> int:
@@ -281,8 +334,8 @@ def clear(paths) -> int:
             if is_own_dir(target):
                 if not one_volume(target, os.lstat(root).st_dev, unlock=True):
                     print("sweep-scratch: not deleting %s: a volume is mounted inside it, or "
-                          "part of it cannot be opened. Unmount the volume first." % path,
-                          file=sys.stderr)
+                          "part of it could not be examined. If a volume is mounted there, "
+                          "unmount it first." % path, file=sys.stderr)
                     status = 1
                     continue
                 remove_tree(target)
@@ -310,7 +363,7 @@ def main() -> None:
                      "(write a name that starts with '-' as ./-name)")
         sys.exit(clear(args[1:]))
     if args == ["--dry-run"]:
-        sweep(None, dry_run=True)
+        sweep(frozenset(), dry_run=True)
         return
     if args:
         sys.exit("usage: sweep-scratch.py [--dry-run | --clear PATH...]")
@@ -319,9 +372,9 @@ def main() -> None:
     named = payload.get("scratchpad_dir")
     if not isinstance(named, str) or not os.path.isabs(named):
         named = None
-    # The folder never to delete: whatever the system opens for the path as
+    # The folders never to delete: whatever the system opens for the path as
     # sent, found now, since the sweep may delete a link the path goes through.
-    keep = identity(named) if named else None
+    keep = opened(named) if named else frozenset()
     # The folder to touch: one cleaned spelling, used for the checks and the
     # touch alike. The raw one can reach through a link (a trailing "/") that
     # checks made on a cleaned copy never see.

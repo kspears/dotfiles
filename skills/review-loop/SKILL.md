@@ -68,9 +68,9 @@ Proof and review runs leave clones, build output, and dependency folders in the 
 temp directory, and a day of them can fill the disk.
 
 - To compare versions, reuse one checkout: switch it, or add one `git worktree add --detach` and
-  take it away with `git worktree remove` when the proof is done. A worktree left on a named
-  branch keeps that branch locked after its folder is swept, until `git worktree prune`. Do not
-  clone again for each run or each round.
+  take it away with `git worktree remove` when the proof is done (`--force` if build output is
+  left in it). A worktree left on a named branch keeps that branch locked after its folder is
+  swept, until `git worktree prune`. Do not clone again for each run or each round.
 - Once the criteria table holds the evidence from a round, delete the clones, build output, and
   dependency folders this work created in scratch. Keep the small files the hand-over cites, such as
   logs and screenshots.
