@@ -20,10 +20,12 @@ SCRIPT = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
 #                   not an OSError, once the path exists
 #   FAKE_HEARTBEAT  this scratchpad is touched when the walk over it starts, as
 #                   by its session's heartbeat arriving mid-sweep
+#   FAKE_NO_LINKS   opening a symlink raises an error that is not an OSError
 DOCTORED = """
-import os, runpy, sys
-mount, broken, beat = (os.environ.get("FAKE_" + k) for k in ("MOUNT", "BROKEN", "HEARTBEAT"))
-real_stat, real_lstat, real_fwalk = os.stat, os.lstat, os.fwalk
+import os, runpy, shutil, sys       # shutil first: it picks its delete by what os offers
+mount, broken, beat, no_links = (os.environ.get("FAKE_" + k)
+                                 for k in ("MOUNT", "BROKEN", "HEARTBEAT", "NO_LINKS"))
+real_stat, real_lstat, real_fwalk, real_open = os.stat, os.lstat, os.fwalk, os.open
 there = real_lstat(mount) if mount else None
 def doctor(info):
     if there is None or (info.st_dev, info.st_ino) != (there.st_dev, there.st_ino):
@@ -42,7 +44,11 @@ def fwalk(top, *args, **kwargs):
     if top == beat:
         os.utime(top)
     return real_fwalk(top, *args, **kwargs)
-os.stat, os.lstat, os.fwalk = stat, lstat, fwalk
+def open_(path, flags, mode=0o777, *, dir_fd=None):
+    if no_links and os.path.stat.S_ISLNK(real_lstat(path, dir_fd=dir_fd).st_mode):
+        raise RuntimeError("doctored: opened the link %r" % (path,))
+    return real_open(path, flags, mode, dir_fd=dir_fd)
+os.stat, os.lstat, os.fwalk, os.open = stat, lstat, fwalk, open_
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -423,6 +429,38 @@ class SweepScratchTest(ScratchTestCase):
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
         self.assertEqual(os.listdir(os.path.dirname(pad)), ["scratchpad.swept.old"])
 
+    def test_one_broken_leftover_does_not_hold_up_the_next(self):
+        session = os.path.join(self.root, "s", "111")
+        broken, fine = (os.path.join(session, "scratchpad.swept.%d" % n) for n in (1, 2))
+        for path in (broken, fine):
+            os.makedirs(os.path.join(path, "half"))
+        res = self.doctored(payload={"hook_event_name": "SessionStart"}, broken=broken)
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertEqual(os.listdir(session), ["scratchpad.swept.1"])
+
+    def test_link_to_a_folder_that_cannot_be_opened_is_no_obstacle(self):
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(os.path.join(outside, "locked", "keep"))
+        os.chmod(os.path.join(outside, "locked"), 0)
+        pad = self.scratchpad("s", "111")
+        os.symlink(os.path.join(outside, "locked"), os.path.join(pad, "clone", "link"))
+        self.age(pad, 72)
+        self.run_event()
+        self.assertFalse(os.path.exists(pad))
+        self.assertEqual(os.stat(os.path.join(outside, "locked")).st_mode & 0o777, 0)
+
+    def test_links_to_folders_are_not_opened(self):
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(os.path.join(outside, "keep"))
+        pad = self.scratchpad("s", "111")
+        os.symlink(outside, os.path.join(pad, "clone", "link"))
+        os.symlink(outside, os.path.join(pad, "toplink"))
+        self.age(pad, 72)
+        res = self.doctored(payload={"hook_event_name": "SessionStart"}, no_links="1")
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertFalse(os.path.exists(os.path.dirname(pad)))
+        self.assertTrue(os.path.isdir(os.path.join(outside, "keep")))
+
     def test_unreadable_scratchpad_does_not_hold_up_its_leftover(self):
         pad = self.scratchpad("s", "111", idle_hours=72)
         swept = os.path.join(os.path.dirname(pad), "scratchpad.swept.1")
@@ -507,14 +545,20 @@ class SweepScratchTest(ScratchTestCase):
     def test_dry_run_lists_leftovers_and_changes_nothing(self):
         pad = self.scratchpad("s", "111", files=("locked/a.txt",))
         os.chmod(os.path.join(pad, "locked"), 0)
+        os.makedirs(os.path.join(pad, "listed", "sub"))
+        os.chmod(os.path.join(pad, "listed"), 0o400)      # can be listed, not entered
         self.age(pad, 30)
         swept = os.path.join(self.root, "s", "222", "scratchpad.swept.1")
         os.makedirs(swept)
+        os.chmod(swept, 0)
         res = self.cli("--dry-run")
         self.assertEqual((res.returncode, res.stderr), (0, ""))
         self.assertEqual(res.stdout, "   30h idle  %s\n unfinished  %s\n" % (pad, swept))
         self.assertEqual(os.stat(os.path.join(pad, "locked")).st_mode & 0o777, 0)
-        self.assertTrue(os.path.isdir(swept))
+        self.assertEqual(os.stat(os.path.join(pad, "listed")).st_mode & 0o777, 0o400)
+        self.assertEqual(os.stat(swept).st_mode & 0o777, 0)
+        self.run_event()                    # and the real sweep finishes the leftover
+        self.assertFalse(os.path.exists(swept))
 
     def test_dry_run_lists_and_deletes_nothing(self):
         idle = self.scratchpad("s", "111", idle_hours=30)
@@ -670,6 +714,16 @@ class ClearTest(ScratchTestCase):
             os.close(here)
         self.assertCleared(self.cli("--clear", top))
         self.assertFalse(os.path.exists(top))
+
+    def test_link_to_a_folder_that_cannot_be_opened_is_no_obstacle(self):
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(os.path.join(outside, "locked", "keep"))
+        os.chmod(os.path.join(outside, "locked"), 0)
+        clone = os.path.join(self.pad, "clone")
+        os.symlink(os.path.join(outside, "locked"), os.path.join(clone, "link"))
+        self.assertCleared(self.cli("--clear", clone))
+        self.assertFalse(os.path.exists(clone))
+        self.assertEqual(os.stat(os.path.join(outside, "locked")).st_mode & 0o777, 0)
 
     def test_deeply_locked_folders_are_deleted_in_one_run(self):
         deep = os.path.join(self.pad, "a", "b", "c", "d")

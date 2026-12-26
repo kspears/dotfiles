@@ -43,6 +43,8 @@ Nothing is deleted on another volume. A tree that holds a mount point, such as
 an attached disk image, loses none of its files, to the sweep or to --clear:
 deleting a tree does not stop at a mount point by itself. Looking for one can
 leave a folder that its owner could not open readable, and nothing else changed.
+A tree nested deeper than the process may hold folders open at once (or, before
+Python 3.12, deeper than its recursion limit) is left alone whole.
 
 An idle scratchpad is first renamed to `scratchpad.swept.<time>` and then
 deleted. Its session, if it wakes, finds the scratchpad gone and not half
@@ -103,37 +105,44 @@ def is_own_dir(path: str, device=None) -> bool:
 
 
 def one_volume(top: str, device: int, unlock: bool) -> bool:
-    """True when the directory `top` and every directory below it are on
-    `device`, so that no volume is mounted anywhere inside. Links are not
-    followed. Checked before a tree is deleted.
+    """True when the directory `top` and every directory below it that a delete
+    could reach are on `device`, so that no volume is mounted where files would
+    be removed. Links are not followed. Checked before a tree is deleted.
 
     The walk goes by directory descriptor, so a path too long to name is no
     obstacle. With `unlock`, a directory its owner cannot list or enter is
-    opened up on the way, as deleting it needs anyway, and anything that still
-    cannot be examined counts as False. Without it, the walk changes nothing
-    and passes over what it cannot open.
+    opened up on the way, as deleting it needs anyway; without it, the walk
+    changes nothing. A directory that still cannot be opened is passed over: a
+    delete cannot get into it either. Any other failure counts as False.
     """
-    def checked(info, path, dir_fd=None) -> bool:
-        """False for a link (nothing to walk). Raises LookupError off-volume."""
-        if not stat.S_ISDIR(info.st_mode):
+    def walkable(name: str, dir_fd=None) -> bool:
+        """True for a directory to walk into. LookupError if it is off-volume."""
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                return False        # a link, even one to a folder: not followed
+            if info.st_dev != device:
+                raise LookupError(name)
+            if unlock and info.st_mode & 0o500 != 0o500:
+                os.chmod(name, 0o700, dir_fd=dir_fd)
+        except PermissionError:
             return False
-        if info.st_dev != device:
-            raise LookupError(path)
-        if unlock and info.st_mode & 0o500 != 0o500:
-            os.chmod(path, 0o700, dir_fd=dir_fd)
         return True
 
     failed = []
     try:
-        if not checked(os.lstat(top), top):
+        if not stat.S_ISDIR(os.lstat(top).st_mode):
             return False
+        walkable(top)
+        # os.fwalk lists links to folders too, and would open one to find out
+        # that it is a link: only the names left in dirnames are entered.
         for _, dirnames, _, here in os.fwalk(top, onerror=failed.append):
-            for name in dirnames:
-                checked(os.stat(name, dir_fd=here, follow_symlinks=False), name, here)
+            dirnames[:] = [name for name in dirnames if walkable(name, here)]
+    except PermissionError:
+        return True
     except (OSError, LookupError, RecursionError):
         return False
-    # os.fwalk reports a directory it could not open and carries on without it.
-    return not any(unlock or not isinstance(err, PermissionError) for err in failed)
+    return all(isinstance(err, PermissionError) for err in failed)
 
 
 def subdirs(path: str) -> list:
@@ -242,29 +251,22 @@ def remove_tree(top: str) -> None:
         shutil.rmtree(top, **{_ON_ERROR: unlock})
 
 
-def finish_leftovers(session: str, keep, device: int, dry_run: bool) -> bool:
-    """Delete what earlier sweeps renamed in this session folder and did not
-    finish deleting. True if anything was deleted."""
-    deleted = False
-    for swept in subdirs(session):
-        if not os.path.basename(swept).startswith(SWEPT):
-            continue
-        if identity(swept, follow_symlinks=False) in keep:
-            continue
-        if not is_own_dir(swept, device) or not one_volume(swept, device, unlock=not dry_run):
-            continue
-        if dry_run:
-            print(" unfinished  %s" % swept)
-            continue
-        remove_tree(swept)
-        deleted = True
-    return deleted
+def finish_leftover(swept: str, keep, device: int, dry_run: bool) -> bool:
+    """Delete what an earlier sweep renamed and did not finish deleting. True
+    if anything was deleted."""
+    if identity(swept, follow_symlinks=False) in keep:
+        return False
+    if not is_own_dir(swept, device) or not one_volume(swept, device, unlock=not dry_run):
+        return False
+    if dry_run:
+        print(" unfinished  %s" % swept)
+        return False
+    remove_tree(swept)
+    return True
 
 
-def sweep_scratchpad(session: str, keep, device: int, dry_run: bool) -> bool:
-    """Delete the session's scratchpad if it is idle. True if it was deleted."""
-    pad = os.path.join(session, "scratchpad")
-
+def sweep_scratchpad(pad: str, keep, device: int, dry_run: bool) -> bool:
+    """Delete the scratchpad if it is idle. True if it was deleted."""
     def idle_hours() -> float:
         return (time.time() - last_activity(pad)) / 3600
 
@@ -280,7 +282,7 @@ def sweep_scratchpad(session: str, keep, device: int, dry_run: bool) -> bool:
     # session may have had a turn meanwhile.
     if idle_hours() < MAX_IDLE_HOURS:
         return False
-    swept = "%s.%d" % (os.path.join(session, SWEPT), time.time_ns())
+    swept = "%s.%d" % (os.path.join(os.path.dirname(pad), SWEPT), time.time_ns())
     os.rename(pad, swept)
     remove_tree(swept)
     return True
@@ -297,12 +299,16 @@ def sweep(keep, dry_run: bool) -> None:
         return
     for project in subdirs(root):
         for session in subdirs(project):
+            # Leftovers first, each on its own, then the scratchpad.
+            jobs = [(finish_leftover, path) for path in subdirs(session)
+                    if os.path.basename(path).startswith(SWEPT)]
+            jobs.append((sweep_scratchpad, os.path.join(session, "scratchpad")))
             deleted = False
-            for step in (finish_leftovers, sweep_scratchpad):
+            for job, path in jobs:
                 try:
-                    deleted = step(session, keep, device, dry_run) or deleted
+                    deleted = job(path, keep, device, dry_run) or deleted
                 except Exception:  # pylint: disable=broad-except
-                    # Fail open, one step at a time: whatever went wrong, this
+                    # Fail open, one folder at a time: whatever went wrong, this
                     # one stays for the next sweep and the rest are still done.
                     continue
             if deleted:
