@@ -45,9 +45,10 @@ deleting a tree does not stop at a mount point by itself. Looking for one can
 leave a folder that its owner could not open readable, and nothing else changed.
 
 What cannot be examined is not deleted. A tree is also left alone whole when a
-folder in it cannot be opened even after its permissions are tried, or when it
-is nested deeper than the process may hold folders open at once (or, before
-Python 3.12, deeper than its recursion limit).
+folder in it cannot be opened, or looks locked and its permissions cannot be
+changed, or when it is nested deeper than the process may hold folders open at
+once (or, before Python 3.12, deeper than its recursion limit). Nothing reports
+such a tree: it stays until the folder is dealt with.
 
 An idle scratchpad is first renamed to `scratchpad.swept.<time>` and then
 deleted. Its session, if it wakes, finds the scratchpad gone and not half

@@ -26,10 +26,12 @@ SCRIPT = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
 #                   is refused, yet it opens: an immutable or foreign folder
 #                   that an access-control list still lets this user into
 #   FAKE_SEALED     this folder cannot be opened, whatever its bits say
+#   FAKE_UNSEEN     a folder of this name cannot even be looked at from the
+#                   folder that holds it
 DOCTORED = """
 import os, runpy, shutil, sys       # shutil first: it picks its delete by what os offers
-mount, broken, beat, no_links, locked, sealed = (os.environ.get("FAKE_" + k) for k in (
-    "MOUNT", "BROKEN", "HEARTBEAT", "NO_LINKS", "LOCKED", "SEALED"))
+mount, broken, beat, no_links, locked, sealed, unseen = (os.environ.get("FAKE_" + k) for k in (
+    "MOUNT", "BROKEN", "HEARTBEAT", "NO_LINKS", "LOCKED", "SEALED", "UNSEEN"))
 real_stat, real_lstat, real_fwalk, real_open, real_chmod = (
     os.stat, os.lstat, os.fwalk, os.open, os.chmod)
 def same(info, path):
@@ -42,6 +44,8 @@ def doctor(info):
         fields[0] &= ~0o777         # st_mode
     return os.stat_result(fields) if fields != list(info[:10]) else info
 def stat(path, *args, **kwargs):
+    if unseen and path == unseen and kwargs.get("dir_fd") is not None:
+        raise PermissionError(13, "doctored: Permission denied", path)
     return doctor(real_stat(path, *args, **kwargs))
 def lstat(path, *args, **kwargs):
     if broken and isinstance(path, str) and path.startswith(broken):
@@ -491,8 +495,8 @@ class SweepScratchTest(ScratchTestCase):
                               idle_hours=72)
         stuck = os.path.join(pad, "deep", "stuck")
         other = self.scratchpad("s", "222", idle_hours=72)
-        for fake in ("locked", "sealed"):
-            res = self.doctored(payload={"hook_event_name": "SessionStart"}, **{fake: stuck})
+        for fake, value in (("locked", stuck), ("sealed", stuck), ("unseen", "stuck")):
+            res = self.doctored(payload={"hook_event_name": "SessionStart"}, **{fake: value})
             self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), fake)
             self.assertEqual(os.listdir(os.path.dirname(pad)), ["scratchpad"], fake)
             self.assertTrue(os.path.isfile(os.path.join(stuck, "x.txt")), fake)
@@ -571,6 +575,21 @@ class SweepScratchTest(ScratchTestCase):
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
         self.run_event()                    # and without the mount it is swept as usual
         self.assertFalse(os.path.exists(pad))
+
+    def test_leftover_holding_a_mounted_volume_is_left_whole(self):
+        session = os.path.join(self.root, "s", "111")
+        vol = os.path.join(session, "scratchpad.swept.3", "build", "vol")
+        os.makedirs(vol)
+        with open(os.path.join(vol, "keep.txt"), "w") as fh:
+            fh.write("x")
+        other = self.scratchpad("s", "222", idle_hours=72)
+        for mount in (vol, os.path.dirname(os.path.dirname(vol))):
+            res = self.doctored(payload={"hook_event_name": "SessionStart"}, mount=mount)
+            self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""), mount)
+            self.assertTrue(os.path.isfile(os.path.join(vol, "keep.txt")), mount)
+        self.assertFalse(os.path.exists(other))
+        self.run_event()                    # and without the mount it is finished
+        self.assertFalse(os.path.exists(session))
 
     def test_one_broken_session_does_not_stop_the_sweep(self):
         first = self.scratchpad("s", "111", idle_hours=72)
@@ -767,10 +786,10 @@ class ClearTest(ScratchTestCase):
 
     def test_tree_with_a_folder_that_cannot_be_examined_is_refused(self):
         clone, stuck = os.path.join(self.pad, "clone"), os.path.join(self.pad, "clone", "src")
-        for n, fake in enumerate(("locked", "sealed")):
+        for n, (fake, value) in enumerate((("locked", stuck), ("sealed", stuck), ("unseen", "src"))):
             extra = os.path.join(self.pad, "extra%d.txt" % n)
             open(extra, "w").close()
-            res = self.doctored("--clear", clone, extra, **{fake: stuck})
+            res = self.doctored("--clear", clone, extra, **{fake: value})
             self.assertEqual((res.returncode, res.stdout), (1, ""), fake)
             self.assertIn("could not be examined", res.stderr)
             self.assertTrue(os.path.isfile(os.path.join(stuck, "a.go")), fake)
