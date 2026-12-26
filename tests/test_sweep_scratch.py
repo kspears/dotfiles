@@ -11,7 +11,7 @@ from hookrun import HOOKS_DIR, run_hook
 HOUR = 3600
 
 
-class SweepScratchTest(unittest.TestCase):
+class ScratchTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = os.path.realpath(self._tmp.name)
@@ -44,6 +44,12 @@ class SweepScratchTest(unittest.TestCase):
             os.utime(os.path.join(scratchpad, name), (when, when), follow_symlinks=False)
         os.utime(scratchpad, (when, when))
 
+    def cli(self, *args, cwd=None) -> subprocess.CompletedProcess:
+        script = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
+        return subprocess.run([sys.executable, "-B", script, *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, env={**os.environ, **self.env},
+                              cwd=cwd, timeout=30, check=False)
+
     def run_event(self, event="SessionStart", own=None):
         payload = {"hook_event_name": event, "session_id": "s", "cwd": self.base}
         if own:
@@ -52,6 +58,8 @@ class SweepScratchTest(unittest.TestCase):
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
         return res
 
+
+class SweepScratchTest(ScratchTestCase):
     def test_idle_desktop_scratchpad_is_removed_with_its_folder(self):
         pad = self.scratchpad("s", "111", idle_hours=25)
         self.run_event()
@@ -159,17 +167,159 @@ class SweepScratchTest(unittest.TestCase):
             self.assertEqual((res.returncode, res.stdout), (0, ""))
         self.assertTrue(os.path.isdir(pad))
 
+    def test_symlinked_parent_folders_are_not_followed(self):
+        outside = os.path.join(self.base, "outside")
+        pad = os.path.join(outside, "sess", "scratchpad")
+        os.makedirs(pad)
+        with open(os.path.join(pad, "keep.txt"), "w") as fh:
+            fh.write("x")
+        self.age(pad, 72)
+        os.makedirs(os.path.join(self.root, "s"))
+        os.symlink(outside, os.path.join(self.root, "plink"))              # project level
+        os.symlink(os.path.join(outside, "sess"), os.path.join(self.root, "s", "9"))  # session level
+        self.run_event()
+        self.assertTrue(os.path.isfile(os.path.join(pad, "keep.txt")))
+
+    def test_symlinked_temp_directory_is_not_swept(self):
+        real = os.path.join(self.base, "elsewhere")
+        os.rename(self.root, real)
+        os.symlink(real, self.root)
+        pad = os.path.join(real, "s", "111", "scratchpad")
+        os.makedirs(pad)
+        self.age(pad, 72)
+        self.run_event()
+        self.assertTrue(os.path.isdir(pad))
+
+    def test_dot_named_session_folder_is_swept(self):
+        pad = self.scratchpad(".hidden", ".sess", idle_hours=72)
+        self.run_event()
+        self.assertFalse(os.path.exists(pad))
+
+    def test_unreadable_folder_is_removed_and_nothing_outside_is_changed(self):
+        pad = self.scratchpad("s", "111", files=("locked/a.txt",))
+        session = os.path.dirname(pad)
+        os.chmod(session, 0o755)
+        os.chmod(os.path.join(pad, "locked"), 0)
+        self.age(pad, 72)
+        keep = self.scratchpad("s", "222", idle_hours=1)
+        watched = [os.path.dirname(keep), os.path.join(self.root, "s"), self.root]
+        for path in watched:
+            os.chmod(path, 0o755)
+        self.run_event()
+        self.assertFalse(os.path.exists(session))
+        for path in watched:
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o755, path)
+
+    def test_heartbeat_ignores_a_path_that_is_not_a_scratchpad(self):
+        old = time.time() - 72 * HOUR
+        elsewhere = os.path.join(self.base, "elsewhere", "scratchpad")
+        inside = os.path.join(self.root, "s", "111", "tasks")
+        for path in (elsewhere, inside):
+            os.makedirs(path)
+            os.utime(path, (old, old))
+            self.run_event("Stop", own=path)
+            self.assertGreater(time.time() - os.stat(path).st_mtime, 71 * HOUR, path)
+
     def test_dry_run_lists_and_deletes_nothing(self):
         idle = self.scratchpad("s", "111", idle_hours=30)
         fresh = self.scratchpad("s", "222", idle_hours=1)
-        script = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
-        res = subprocess.run([sys.executable, "-B", script, "--dry-run"], stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, env={**os.environ, **self.env},
-                             timeout=30, check=False)
+        res = self.cli("--dry-run")
         self.assertEqual((res.returncode, res.stderr), (0, ""))
         self.assertEqual(res.stdout, "   30h idle  %s\n" % idle)
         self.assertTrue(os.path.isdir(idle))
         self.assertTrue(os.path.isdir(fresh))
+
+    def test_unknown_arguments_delete_nothing(self):
+        idle = self.scratchpad("s", "111", idle_hours=30)
+        for args in (("--dry-run", "extra"), ("--sweep",), ("--clear",)):
+            res = self.cli(*args)
+            self.assertNotEqual(res.returncode, 0, args)
+            self.assertIn("usage:", res.stderr)
+        self.assertTrue(os.path.isdir(idle))
+
+
+class ClearTest(ScratchTestCase):
+    """`--clear PATH...`: how an agent deletes what it left in a scratchpad."""
+
+    def setUp(self):
+        super().setUp()
+        self.pad = self.scratchpad("s", "111", files=("clone/src/a.go", "evidence.log", "one.txt"))
+
+    def assertCleared(self, res):
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+
+    def assertRefused(self, res):
+        self.assertEqual((res.returncode, res.stdout), (1, ""))
+        self.assertIn("not inside a Claude Code scratchpad", res.stderr)
+
+    def test_folder_and_file_inside_a_scratchpad_are_deleted(self):
+        clone, one = os.path.join(self.pad, "clone"), os.path.join(self.pad, "one.txt")
+        self.assertCleared(self.cli("--clear", clone, one))
+        self.assertEqual(os.listdir(self.pad), ["evidence.log"])
+
+    def test_relative_path_and_cli_layout(self):
+        pad = self.scratchpad("-Users-me-proj", "uuid-1", files=("a b/[x]/f",))
+        self.assertCleared(self.cli("--clear", "a b", cwd=pad))
+        self.assertEqual(os.listdir(pad), [])
+
+    def test_read_only_and_unreadable_trees_are_deleted(self):
+        clone = os.path.join(self.pad, "clone")
+        os.makedirs(os.path.join(clone, "locked", "deep"))
+        os.chmod(os.path.join(clone, "locked"), 0)
+        os.chmod(os.path.join(clone, "src", "a.go"), 0o444)
+        os.chmod(os.path.join(clone, "src"), 0o555)
+        self.assertCleared(self.cli("--clear", clone))
+        self.assertFalse(os.path.exists(clone))
+
+    def test_missing_path_is_not_an_error(self):
+        self.assertCleared(self.cli("--clear", os.path.join(self.pad, "gone")))
+
+    def test_link_inside_a_scratchpad_is_deleted_as_a_link(self):
+        outside = os.path.join(self.base, "outside")
+        os.makedirs(outside)
+        link = os.path.join(self.pad, "link")
+        os.symlink(outside, link)
+        self.assertCleared(self.cli("--clear", link))
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.isdir(outside))
+
+    def test_paths_outside_a_scratchpad_are_refused(self):
+        outside = os.path.join(self.base, "outside", "s", "111", "scratchpad", "clone")
+        tasks = os.path.join(self.root, "s", "111", "tasks", "out")
+        deep = os.path.join(self.root, "a", "b", "c", "scratchpad", "clone")
+        for path in (outside, tasks, deep):
+            os.makedirs(path)
+        os.symlink(os.path.dirname(outside), os.path.join(self.pad, "exit"))
+        refused = [
+            outside,                                    # same shape, wrong root
+            tasks,                                      # a session's other folder
+            deep,                                       # a scratchpad at the wrong depth
+            self.pad,                                   # the scratchpad itself
+            os.path.join(self.pad, "."),
+            os.path.dirname(self.pad),                  # its session folder
+            self.root,
+            os.path.join(self.pad, "..", "tasks", "out"),      # climbs out
+            os.path.join(self.pad, "exit", "clone"),           # leaves through a link
+            self.base,
+            "/",
+        ]
+        for path in refused:
+            with self.subTest(path=path):
+                self.assertRefused(self.cli("--clear", path))
+        for path in (outside, tasks, deep, os.path.join(self.pad, "clone", "src", "a.go")):
+            self.assertTrue(os.path.exists(path), path)
+
+    def test_a_refused_path_does_not_stop_the_others(self):
+        res = self.cli("--clear", self.base, os.path.join(self.pad, "one.txt"))
+        self.assertRefused(res)
+        self.assertFalse(os.path.exists(os.path.join(self.pad, "one.txt")))
+
+    def test_scratchpad_reached_through_a_linked_session_folder_is_refused(self):
+        outside = os.path.join(self.base, "outside", "sess")
+        os.makedirs(os.path.join(outside, "scratchpad", "clone"))
+        os.symlink(outside, os.path.join(self.root, "s", "9"))
+        self.assertRefused(self.cli("--clear", os.path.join(self.root, "s", "9", "scratchpad", "clone")))
+        self.assertTrue(os.path.isdir(os.path.join(outside, "scratchpad", "clone")))
 
 
 if __name__ == "__main__":

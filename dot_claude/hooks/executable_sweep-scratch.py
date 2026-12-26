@@ -8,28 +8,36 @@ along with the session's transcript: after cleanupPeriodDays for a CLI session,
 and never for a desktop one. Until then, or until a reboot clears /tmp, the
 clones and build output that proof and review runs leave there pile up.
 
-Registered as a background (async) hook on three events:
+As a hook, registered in the background (async) on three events:
 
   SessionStart            delete every scratchpad idle for MAX_IDLE_HOURS
   UserPromptSubmit, Stop  heartbeat only
 
 Every run first touches the session's own scratchpad, named by `scratchpad_dir`
-in the payload. That heartbeat is what makes a session in use never look idle,
-whether or not it writes to its scratchpad. A scratchpad counts as idle by the
-newest mtime of the directory and its direct children, so one written to by a
-Claude Code too old to send `scratchpad_dir` is still seen as active.
+in the payload, so a session that has had a turn within MAX_IDLE_HOURS keeps its
+scratchpad whether or not it wrote there. A scratchpad counts as idle by the
+newest mtime of the directory and its direct children, which also covers a
+Claude Code too old to send `scratchpad_dir`. A session left untouched for
+longer, or a single turn that runs longer and writes only deep inside a
+subfolder, loses its scratchpad: Claude Code already tells sessions that routine
+cleanup may clear it.
 
-Only real directories named `scratchpad`, owned by this user, two levels below
-the temp directory are deleted. Symlinks are never followed.
+A sweep deletes only directories named `scratchpad`, owned by this user, exactly
+two real directories below the temp directory. No symlink is followed at any
+level, so nothing outside the temp directory is reached.
 
-    sweep-scratch.py --dry-run
+As a command, for a person or an agent:
 
-lists what a sweep would delete, and deletes nothing.
+    sweep-scratch.py --dry-run         list what a sweep would delete
+    sweep-scratch.py --clear PATH...   delete PATH, only if it is inside a scratchpad
 
-Fail-open like the other hooks: on any error the scratchpad stays for the next
-sweep, and nothing is reported to the session.
+--clear is how an agent deletes the clones and build output it left in its
+scratchpad. It refuses any path that is not strictly inside a scratchpad, so it
+is safe to run without the confirmation that `rm -rf` needs.
+
+As a hook it is fail-open like the others: on any error the scratchpad stays for
+the next sweep, and nothing is reported to the session.
 """
-import glob
 import os
 import shutil
 import stat
@@ -53,6 +61,34 @@ def temp_root() -> str:
     return os.path.join(base, "claude-%d" % os.getuid())
 
 
+def is_own_dir(path: str) -> bool:
+    """True for a real directory, not a link to one, that this user owns."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+
+
+def subdirs(path: str) -> list:
+    """The real directories directly inside path. Links are left out."""
+    try:
+        with os.scandir(path) as entries:
+            return sorted(e.path for e in entries if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return []
+
+
+def scratchpad_parts(path: str, root: str):
+    """path relative to root as a list, if it is a scratchpad or inside one:
+    [project, session, "scratchpad", ...]. None for any other path. Both
+    arguments must already have their symlinks resolved."""
+    parts = os.path.relpath(path, root).split(os.sep)
+    if len(parts) < 3 or parts[0] == os.pardir or parts[2] != "scratchpad":
+        return None
+    return parts
+
+
 def last_activity(scratchpad: str) -> float:
     newest = os.lstat(scratchpad).st_mtime
     with os.scandir(scratchpad) as entries:
@@ -63,64 +99,121 @@ def last_activity(scratchpad: str) -> float:
 
 def idle_scratchpads(root: str, own, now: float):
     """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except `own`."""
-    pattern = os.path.join(glob.escape(root), "*", "*", "scratchpad")
-    for path in sorted(glob.glob(pattern)):
-        try:
-            info = os.lstat(path)
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                continue
-            if own and os.path.samefile(path, own):
-                continue
-            hours = (now - last_activity(path)) / 3600
-        except OSError:
-            continue
-        if hours >= MAX_IDLE_HOURS:
-            yield path, hours
-
-
-def _unlock(func, path, _exc) -> None:
-    """rmtree error handler: a read-only directory, such as a Go module cache,
-    blocks deleting what it holds. Make it writable and retry the delete once."""
-    if func not in (os.unlink, os.rmdir):
+    if not is_own_dir(root):
         return
-    try:
-        os.chmod(os.path.dirname(path), 0o700)
-        func(path)
-    except OSError:
-        pass
+    for project in subdirs(root):
+        for session in subdirs(project):
+            path = os.path.join(session, "scratchpad")
+            if not is_own_dir(path):
+                continue
+            try:
+                if own and os.path.samefile(path, own):
+                    continue
+                hours = (now - last_activity(path)) / 3600
+            except OSError:
+                continue
+            if hours >= MAX_IDLE_HOURS:
+                yield path, hours
 
 
-def remove(scratchpad: str) -> None:
-    try:
-        shutil.rmtree(scratchpad, **{_ON_ERROR: _unlock})
-        # The desktop layout's s/<id>/ holds nothing else. A CLI session's folder
-        # also holds task output, so this fails there and the folder stays.
-        os.rmdir(os.path.dirname(scratchpad))
-    except OSError:
-        pass
+def remove_tree(top: str) -> None:
+    """Delete the directory `top`, as far as permissions allow.
+
+    A read-only directory, such as a Go module cache, blocks deleting what it
+    holds, and an unreadable one cannot be listed. The handler makes such a
+    directory writable and retries the delete; the second pass enters the ones
+    the first could not list. Nothing outside `top` is changed.
+    """
+    def unlock(func, path, _exc) -> None:
+        try:
+            if path != top:
+                os.chmod(os.path.dirname(path), 0o700)
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                os.chmod(path, 0o700)
+            if func in (os.unlink, os.rmdir):
+                func(path)
+        except OSError:
+            pass
+
+    for _ in range(2):
+        if not is_own_dir(top):
+            return
+        shutil.rmtree(top, **{_ON_ERROR: unlock})
+
+
+def sweep(own, dry_run: bool) -> None:
+    for path, hours in idle_scratchpads(temp_root(), own, time.time()):
+        if dry_run:
+            print("%5.0fh idle  %s" % (hours, path))
+            continue
+        remove_tree(path)
+        try:
+            # The desktop layout's s/<id>/ holds nothing else. A CLI session's
+            # folder also holds task output, so this fails there and it stays.
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            pass
+
+
+def clear(paths) -> int:
+    """Delete each path that lies strictly inside a scratchpad; refuse the rest."""
+    root = os.path.realpath(temp_root())
+    status = 0
+    for path in paths:
+        full = os.path.abspath(path)
+        # Resolve links in the folders above the target, never the target itself:
+        # a link is deleted as a link.
+        target = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
+        parts = scratchpad_parts(target, root)
+        if not parts or len(parts) < 4 or not is_own_dir(os.path.join(root, *parts[:3])):
+            print("sweep-scratch: not deleting %s: it is not inside a Claude Code scratchpad "
+                  "under %s. Ask the user before deleting it another way." % (path, root),
+                  file=sys.stderr)
+            status = 1
+            continue
+        try:
+            if is_own_dir(target):
+                remove_tree(target)
+            else:
+                os.unlink(target)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print("sweep-scratch: could not delete %s: %s" % (path, exc), file=sys.stderr)
+            status = 1
+            continue
+        if os.path.lexists(target):
+            print("sweep-scratch: could not delete all of %s: check its permissions" % path,
+                  file=sys.stderr)
+            status = 1
+    return status
 
 
 def main() -> None:
-    dry_run = "--dry-run" in sys.argv[1:]
-    payload = {} if dry_run else read_payload(EMPTY)
+    args = sys.argv[1:]
+    if args[:1] == ["--clear"]:
+        if len(args) < 2:
+            sys.exit("usage: sweep-scratch.py --clear PATH...")
+        sys.exit(clear(args[1:]))
+    if args == ["--dry-run"]:
+        sweep(None, dry_run=True)
+        return
+    if args:
+        sys.exit("usage: sweep-scratch.py [--dry-run | --clear PATH...]")
 
+    payload = read_payload(EMPTY)
     own = payload.get("scratchpad_dir")
-    if not isinstance(own, str) or not os.path.isdir(own):
+    root = os.path.realpath(temp_root())
+    if (not isinstance(own, str) or not is_own_dir(own)
+            or len(scratchpad_parts(os.path.realpath(own), root) or ()) != 3):
         own = None
     if own:
         try:
             os.utime(own)
         except OSError:
             pass
-
-    if not dry_run and payload.get("hook_event_name") != "SessionStart":
-        return
-
-    for path, hours in idle_scratchpads(temp_root(), own, time.time()):
-        if dry_run:
-            print("%5.0fh idle  %s" % (hours, path))
-        else:
-            remove(path)
+    if payload.get("hook_event_name") == "SessionStart":
+        sweep(own, dry_run=False)
 
 
 if __name__ == "__main__":
