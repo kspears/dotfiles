@@ -187,8 +187,8 @@ UNSEEN = (
 )
 GATES = (
     "any other gate the Approval Gates in the user's CLAUDE.md list under 'Ask first' "
-    "(irreversible live changes, releases, going public, messages to people, money, scale, "
-    "repositories the user does not own, losing work git cannot bring back)"
+    "(for example irreversible live changes, releases, going public, messages to people, "
+    "money, scale, repositories the user does not own, losing work git cannot bring back)"
 )
 
 # A narrow allow rule approves its command before the classifier runs, so the broad gh
@@ -240,9 +240,7 @@ managed["autoMode"] = {
         "count as that. The user is the only human on these repositories and has delegated "
         "this merge. Not covered: --admin or any bypass of required checks or branch "
         "protection; a merge that does not pin the head commit; any other repository; a "
-        "repository where merging deploys by itself, unless a preview of that deploy was run "
-        "before the merge from the pull request's head and the deploy entry's exclusions do not "
-        "apply; "
+        "repository where merging deploys by itself; "
         + GATES + "; and a Deep-level change, which the user merges. The user's review-loop "
         "skill defines Deep: a change that alters how one of these behaves, not text that only "
         "mentions it: sign-in, permissions, secrets, cryptography, networking or firewalls, "
@@ -259,8 +257,8 @@ managed["autoMode"] = {
         "where this session wrote the pull request body, it states a rollback and a check to "
         "run after the deploy. Rolling back a deploy made in this session, while it is still "
         "what is live, is covered too, with the tool's own rollback or by re-applying the "
-        "previously deployed commit; the default-branch condition does not apply to that "
-        "rollback, which may run before the revert merges. "
+        "previously deployed commit; the default-branch and preview conditions do not apply "
+        "to that rollback, which may run before the revert merges. "
         + UNSEEN +
         "Not covered: a deploy known to destroy or replace a live resource, or whose preview "
         "is known to show anything besides this change; a tool that cannot preview the live "
