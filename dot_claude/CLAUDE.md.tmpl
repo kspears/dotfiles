@@ -23,7 +23,9 @@
   searches), and start parallel subagents in one message so they run concurrently.
 - Multi-agent workflows (the Workflow tool) stay opt-in: suggest one with a rough cost when a task
   would gain from it, and run it only when the user asks.
-
+{{ if ne .machine "work" -}}
+- Approval Gates in the home profile cap how many subagents one task may start without asking.
+{{ end }}
 ### Plans
 
 - Plans are saved to `~/.claude/plans/`. Run `/compact` before starting implementation on one.

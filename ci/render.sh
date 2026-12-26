@@ -68,7 +68,7 @@ for profile in "${profiles[@]}"; do
 
   modify="$root/modify_settings.py"
   cp "$root/templates/dot_claude/modify_private_settings.json" "$modify"
-  python3 "$src/ci/check_modify_settings.py" "$modify" "$dest"
+  python3 "$src/ci/check_modify_settings.py" "$modify" "$dest" "$profile"
 done
 
 echo "rendered ${#profiles[@]} profiles into $out"
