@@ -67,6 +67,7 @@ As a hook it is fail-open like the others: on any error the scratchpad stays for
 the next sweep, and nothing is reported to the session.
 """
 import os
+import re
 import shutil
 import stat
 import sys
@@ -78,8 +79,9 @@ from _hookio import EMPTY, read_payload  # noqa: E402
 MAX_IDLE_HOURS = 24
 
 # An idle scratchpad is renamed to this plus ".<time>", in its session folder,
-# before it is deleted.
+# before it is deleted. Only these exact names count as a sweep's leftovers.
 SWEPT = "scratchpad.swept"
+_LEFTOVER = re.compile(re.escape(SWEPT) + r"(\.\d+)?")
 
 # shutil.rmtree's error-handler argument was renamed in Python 3.12.
 _ON_ERROR = "onexc" if sys.version_info >= (3, 12) else "onerror"
@@ -301,7 +303,7 @@ def sweep(keep, dry_run: bool) -> None:
         for session in subdirs(project):
             # Leftovers first, each on its own, then the scratchpad.
             jobs = [(finish_leftover, path) for path in subdirs(session)
-                    if os.path.basename(path).startswith(SWEPT)]
+                    if _LEFTOVER.fullmatch(os.path.basename(path))]
             jobs.append((sweep_scratchpad, os.path.join(session, "scratchpad")))
             deleted = False
             for job, path in jobs:
@@ -349,7 +351,7 @@ def clear(paths) -> int:
                 os.unlink(target)
         except FileNotFoundError:
             continue
-        except OSError as exc:
+        except (OSError, RecursionError) as exc:  # RecursionError: a very deep tree
             print("sweep-scratch: could not delete %s: %s" % (path, exc), file=sys.stderr)
             status = 1
             continue

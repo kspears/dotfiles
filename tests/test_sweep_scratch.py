@@ -17,7 +17,8 @@ SCRIPT = os.path.join(HOOKS_DIR, "executable_sweep-scratch.py")
 #   FAKE_MOUNT      this folder is reported as being on another device, as a
 #                   mount point is, however it is reached
 #   FAKE_BROKEN     lstat of a path starting with this raises an error that is
-#                   not an OSError, once the path exists
+#                   not an OSError, once the path exists: the RecursionError
+#                   that a very deep tree gives an older Python
 #   FAKE_HEARTBEAT  this scratchpad is touched when the walk over it starts, as
 #                   by its session's heartbeat arriving mid-sweep
 #   FAKE_NO_LINKS   opening a symlink raises an error that is not an OSError
@@ -38,7 +39,7 @@ def stat(path, *args, **kwargs):
 def lstat(path, *args, **kwargs):
     if broken and isinstance(path, str) and path.startswith(broken):
         real_lstat(path)            # FileNotFoundError until it exists
-        raise RuntimeError("doctored")
+        raise RecursionError("doctored")
     return doctor(real_lstat(path, *args, **kwargs))
 def fwalk(top, *args, **kwargs):
     if top == beat:
@@ -423,11 +424,20 @@ class SweepScratchTest(ScratchTestCase):
 
     def test_leftover_that_cannot_be_deleted_does_not_hold_up_later_scratchpads(self):
         pad = self.scratchpad("s", "111", idle_hours=72)
-        stuck = os.path.join(os.path.dirname(pad), "scratchpad.swept.old")
+        stuck = os.path.join(os.path.dirname(pad), "scratchpad.swept.7")
         os.makedirs(os.path.join(stuck, "half"))
         res = self.doctored(payload={"hook_event_name": "SessionStart"}, broken=stuck)
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
-        self.assertEqual(os.listdir(os.path.dirname(pad)), ["scratchpad.swept.old"])
+        self.assertEqual(os.listdir(os.path.dirname(pad)), ["scratchpad.swept.7"])
+
+    def test_only_a_sweeps_own_names_count_as_leftovers(self):
+        session = os.path.dirname(self.scratchpad("s", "111", idle_hours=1))
+        names = ("scratchpad.swept-notes", "scratchpad.sweptfoo", "scratchpad.swept.old",
+                 "scratchpad.swept.1.bak", "xscratchpad.swept")
+        for name in names:
+            os.makedirs(os.path.join(session, name, "keep"))
+        self.run_event()
+        self.assertEqual(sorted(os.listdir(session)), sorted(names + ("scratchpad",)))
 
     def test_one_broken_leftover_does_not_hold_up_the_next(self):
         session = os.path.join(self.root, "s", "111")
@@ -732,6 +742,15 @@ class ClearTest(ScratchTestCase):
             os.chmod(os.path.join(self.pad, rel), 0)
         self.assertCleared(self.cli("--clear", os.path.join(self.pad, "a")))
         self.assertFalse(os.path.exists(os.path.join(self.pad, "a")))
+
+    def test_tree_too_deep_for_this_python_is_reported_and_the_rest_cleared(self):
+        clone, one = os.path.join(self.pad, "clone"), os.path.join(self.pad, "one.txt")
+        res = self.doctored("--clear", clone, one, broken=clone)
+        self.assertEqual((res.returncode, res.stdout), (1, ""))
+        self.assertIn("could not delete", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertTrue(os.path.isdir(clone))
+        self.assertFalse(os.path.exists(one))
 
     def test_empty_argument_does_not_mean_the_current_folder(self):
         clone = os.path.join(self.pad, "clone")
