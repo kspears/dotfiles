@@ -269,6 +269,13 @@ class SweepScratchTest(ScratchTestCase):
             self.assertLess(time.time() - os.stat(own).st_mtime, 60, tail)
             self.assertFalse(os.path.exists(other), tail)
 
+    def test_heartbeat_refuses_a_path_with_dot_dot(self):
+        own = self.scratchpad("s", "111", idle_hours=72)
+        self.run_event("Stop", own=os.path.join(own, "clone", ".."))
+        self.assertGreater(time.time() - os.stat(own).st_mtime, 71 * HOUR)
+        self.run_event("SessionStart", own=os.path.join(own, "clone", ".."))
+        self.assertTrue(os.path.isdir(own))      # still its own: never swept
+
     def test_own_scratchpad_named_through_a_link_is_left_alone(self):
         own = self.scratchpad("s", "111", idle_hours=72)
         other = self.scratchpad("s", "222", idle_hours=72)
@@ -278,6 +285,37 @@ class SweepScratchTest(ScratchTestCase):
         self.assertTrue(os.path.isfile(os.path.join(own, "clone", "big.bin")))
         self.assertGreater(time.time() - os.stat(own).st_mtime, 71 * HOUR)
         self.assertFalse(os.path.exists(other))
+
+    def test_own_scratchpad_is_the_folder_the_system_opens(self):
+        """The sweep keeps what the path resolves to, however it is spelled, even
+        when it deletes a link the path goes through."""
+        def peer_to_sub(s, t):      # ".." after a link inside another scratchpad
+            os.symlink(os.path.join(t, "222", "scratchpad", "sub"),
+                       os.path.join(s, "111", "scratchpad", "peer"))
+            return os.path.join(s, "111", "scratchpad", "peer", "..")
+
+        def session_link(s, t):     # ".." after a linked session folder
+            os.symlink(os.path.join(t, "333"), os.path.join(s, "al"))
+            return os.path.join(s, "al", "..", "222", "scratchpad")
+
+        def peer_to_pad(s, t):      # a link the sweep deletes before it gets there
+            os.symlink(os.path.join(t, "222", "scratchpad"),
+                       os.path.join(s, "111", "scratchpad", "peer"))
+            return os.path.join(s, "111", "scratchpad", "peer")
+
+        for n, layout in enumerate((peer_to_sub, session_link, peer_to_pad)):
+            s, t = (os.path.join(self.root, "%s%d" % (name, n)) for name in "st")
+            first = self.scratchpad("s%d" % n, "111", files=("sub/x",))
+            own = self.scratchpad("t%d" % n, "222", files=("sub/x",))
+            last = self.scratchpad("t%d" % n, "333", files=("sub/x",))
+            named = layout(s, t)
+            for pad in (first, own, last):
+                self.age(pad, 72)
+            self.run_event(own=named)
+            self.assertTrue(os.path.isfile(os.path.join(own, "sub", "x")), layout.__name__)
+            self.assertGreater(time.time() - os.stat(own).st_mtime, 71 * HOUR, layout.__name__)
+            self.assertFalse(os.path.exists(first), layout.__name__)
+            self.assertFalse(os.path.exists(last), layout.__name__)
 
     def test_missing_own_scratchpad_does_not_stop_the_sweep(self):
         idle = self.scratchpad("s", "111", idle_hours=72)

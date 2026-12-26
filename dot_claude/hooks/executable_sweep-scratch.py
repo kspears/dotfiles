@@ -24,9 +24,12 @@ cleanup may clear it.
 
 `scratchpad_dir` is cleaned once ("." and extra or trailing "/" removed) and only
 that copy is used. A scratchpad it names through a
-link is not touched, since that would change a folder the link chose. The
-session's own sweep still leaves it alone, because skipping a delete is always
-safe; other sessions judge it by its file times.
+link is not touched, since that would change a folder the link chose.
+
+Separately, a sweep asks the system once, before it deletes anything, which
+folder `scratchpad_dir` opens, links and ".." followed, and never deletes that
+folder. Skipping a delete is always safe, so this check can afford to follow
+links; other sessions judge that scratchpad by its file times.
 
 A sweep deletes only directories named `scratchpad`, owned by this user, exactly
 two directories below the temp directory. Every folder from the temp directory
@@ -131,19 +134,18 @@ def last_activity(scratchpad: str) -> float:
     return max(newest, os.lstat(scratchpad).st_mtime)
 
 
-def same_place(a: str, b: str) -> bool:
-    """True when both paths name the same folder, links followed. Read-only."""
+def identity(path, follow_symlinks: bool = True):
+    """What the system opens for path, as (device, inode). None if nothing."""
     try:
-        return os.path.samefile(a, b)
+        info = os.stat(path, follow_symlinks=follow_symlinks)
     except (OSError, ValueError):
-        return False
+        return None
+    return info.st_dev, info.st_ino
 
 
-def idle_scratchpads(root: str, own, now: float):
-    """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except `own`.
-
-    `own` is whatever the session named, checked or not: it is only compared.
-    """
+def idle_scratchpads(root: str, keep, now: float):
+    """Yield (path, hours idle) for each scratchpad past MAX_IDLE_HOURS, except
+    the one whose identity is `keep`."""
     if not is_own_dir(root):
         return
     for project in subdirs(root):
@@ -151,7 +153,7 @@ def idle_scratchpads(root: str, own, now: float):
             path = os.path.join(session, "scratchpad")
             if not is_own_dir(path):
                 continue
-            if own and same_place(path, own):
+            if keep and identity(path, follow_symlinks=False) == keep:
                 continue
             try:
                 hours = (now - last_activity(path)) / 3600
@@ -186,8 +188,8 @@ def remove_tree(top: str) -> None:
         shutil.rmtree(top, **{_ON_ERROR: unlock})
 
 
-def sweep(own, dry_run: bool) -> None:
-    for path, hours in idle_scratchpads(temp_root(), own, time.time()):
+def sweep(keep, dry_run: bool) -> None:
+    for path, hours in idle_scratchpads(temp_root(), keep, time.time()):
         if dry_run:
             print("%5.0fh idle  %s" % (hours, path))
             continue
@@ -247,17 +249,23 @@ def main() -> None:
         sys.exit("usage: sweep-scratch.py [--dry-run | --clear PATH...]")
 
     payload = read_payload(EMPTY)
-    own = payload.get("scratchpad_dir")
-    # One spelling for every use below. The raw one can reach through a link
-    # ("link/..", a trailing "/") that checks made on a cleaned copy never see.
-    own = os.path.abspath(own) if isinstance(own, str) and os.path.isabs(own) else None
-    if own and is_own_dir(own) and len(locate(own, temp_root()) or ()) == 3:
+    named = payload.get("scratchpad_dir")
+    if not isinstance(named, str) or not os.path.isabs(named):
+        named = None
+    # The folder never to delete: whatever the system opens for the path as
+    # sent, found now, since the sweep may delete a link the path goes through.
+    keep = identity(named) if named else None
+    # The folder to touch: one cleaned spelling, used for the checks and the
+    # touch alike. The raw one can reach through a link (a trailing "/") that
+    # checks made on a cleaned copy never see.
+    own = os.path.abspath(named) if named else None
+    if own and is_own_dir(own) and len(locate(named, temp_root()) or ()) == 3:
         try:
             os.utime(own, follow_symlinks=False)
         except (OSError, NotImplementedError):
             pass
     if payload.get("hook_event_name") == "SessionStart":
-        sweep(own, dry_run=False)
+        sweep(keep, dry_run=False)
 
 
 if __name__ == "__main__":
