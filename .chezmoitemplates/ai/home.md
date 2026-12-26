@@ -1,19 +1,72 @@
 # Home Profile
 
+## Approval Gates
+
+These are the only things that need the user's say-so, in any kind of work, planned or not. For
+everything else: decide, do it, and list the decision in the hand-over. A request to do a gated
+thing approves that thing once, not the next one. A repository's own rules can add gates; they
+cannot remove these.
+
+Ask first:
+
+- **Irreversible live changes:** a preview that shows destroy or replace; deleting or migrating
+  real data; DNS or mail delivery; secrets, credentials, or security settings.
+- **Deploying a branch that has not merged** to a live system.
+- **Releases to users:** TestFlight, the App Store, a published package or image, a tag.
+- **Going public or gone for good:** making a repository, page, or file public; deleting or
+  archiving a repository.
+- **Messages to people:** email, posts, and comments outside the task's own PR.
+- **Money:** more than $20 one-time or $5/month of new recurring spend, counted per task, not per
+  item. Any usage-billed resource with no cap or budget alarm, at any price.
+- **Scale:** more than 25 subagents in one task; review agents are not counted. The Workflow
+  tool only when the user asks for it.
+- **Repositories the user does not own:** pushing, opening a PR, or sending their code to another
+  company's model. Owned means a repository under the GitHub accounts `kspears`,
+  `spearssoftware`, or `spearsbros`; nothing else, the self-hosted git server included.
+- **Losing work git cannot bring back:** deleting or overwriting anything that is not committed
+  and that this session did not create, including uncommitted edits, untracked and ignored
+  files, stashes, unmerged branches, databases and user data, and anything outside the
+  repository. Force-pushes and rewriting pushed history.
+- **Merging a Deep-level change,** or any change whose level no independent reviewer has
+  confirmed. The `review-loop` skill defines the levels.
+- **Departing from the spec or the plan,** or weakening or dropping a criterion.
+- **Being stuck:** the same problem failing three times, or the review loop at its limit.
+
+Do without asking:
+
+- A vague request: take the most likely reading, state the assumption in the first update, and
+  go. Ask only when the readings differ in a way that reaches a gate or would throw away most of
+  the work.
+- A choice that materially affects product behavior, public interfaces, compatibility, security
+  or privacy, or architecture that is expensive to reverse: take the option you would recommend,
+  keep working, and put it under "Needs your call" in the PR. It holds the merge, not the work.
+- Delete committed files, build output, and files this session created.
+- Merge a change in a repository the user owns once an independent reviewer has confirmed it is
+  Quick or Standard, the review loop is clean, CI is green, and "Needs your call" is empty. Docs,
+  comments, and assets that trigger no deploy need no reviewer.
+- Deploy after that merge when the change is reversible: the tool's preview shows what will
+  change live and shows no destroy or replace, and the rollback is written in the PR and restores
+  data and state, not only code. Where the tool cannot preview, or rolling back would not restore
+  data, ask. Verify the live system; if the check fails, roll back and report. Where merging
+  itself deploys, the merge is allowed only if the deploy is.
+
+When you do ask: one message with everything in it, each item self-contained, and keep working on
+whatever does not depend on the answer.
+
 ## Git Workflow
 
 - Create a feature branch before editing; never commit directly to the default branch.
 - Use `feat/short-description` or `fix/short-description` when the repository has no stricter convention.
-- Never rewrite pushed history or force-push.
+- Never rewrite pushed history or force-push without asking.
 - Commit completed work on the branch automatically — do not ask for confirmation.
 - Once the work is complete and committed, follow the `review-loop` skill, push, open the PR, and hand
-  over the evidence, without waiting for a manual test. This replaces the shared rule to stop for one,
-  except in step-by-step mode. In a repository the user does not own, such as a client's, hand over the
-  evidence first and ask before pushing or opening the PR.
-- When told to merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
+  over the evidence, without waiting for a manual test, except in step-by-step mode. In a repository
+  the user does not own, such as a client's, hand over the evidence first and ask before pushing or
+  opening the PR.
+- To merge, run `gh pr merge <number> --squash --delete-branch` from the feature branch.
   That single command merges, switches local to the default branch, pulls, and deletes the local
   branch — do not chain `git checkout` / `git pull` / `git branch -D` after it, they will error.
-- Never merge, tag, or release unless explicitly requested.
+- Merge as Approval Gates allow; never tag or release unless asked.
 - Change a live system (`tofu apply`, `ansible-playbook`, `wrangler deploy`, image pushes,
   `chezmoi apply`) only from an up-to-date default branch after the PR merges; otherwise the next
   default-branch deploy silently reverts it. Before the merge, the proof is the plan, dry run,
@@ -43,8 +96,8 @@ The user decides from evidence that the result meets the starting criteria, not 
   Reviews come from an agent that did not write it, except at Quick.
 - Fix what reviews find and recheck until no correctness, security, or criteria problem is open. Never
   present work as finished while one is.
-- No review or proof overrides a rule that requires asking first, changes a live system, or sends code
-  from a repository the user does not own to another company's model.
+- No review or proof overrides Approval Gates, changes a live system the gates do not allow, or sends
+  code from a repository the user does not own to another company's model.
 - Hand over a table of each criterion, how it was checked, what was observed, and whether it is met.
   Keep the quoted request and private details (names, customer data, incidents, hosts, secrets) out of
   the PR.
@@ -59,16 +112,8 @@ not approve publishing: hand over the evidence and ask before pushing. Post a on
 milestone without waiting for an answer. Make reversible decisions yourself and list them in the PR
 description.
 
-Stop and ask only at a one-way door:
-
-- Changing a live system or shared state: deploys, `tofu apply`, `ansible-playbook`,
-  `wrangler deploy`, `chezmoi apply`, DNS, anything other people use.
-- Merging to the default branch, tagging a release, or publishing an image or package. Merged
-  `main` is what every deploy is made from.
-- Deleting data that has no backup, or migrating real data.
-- Secrets, credentials, security settings, money, or messages sent to anyone.
-- Departing from a decision in the spec or from the plan's scope.
-- The same problem failing three times, or the review loop reaching its limit.
+Stop and ask only at an Approval Gate. Approving a plan does not approve the gated steps in it
+unless the plan names them.
 
 ## Personal Tools
 
