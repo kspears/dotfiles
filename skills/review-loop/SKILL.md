@@ -78,8 +78,8 @@ temp directory, and a day of them can fill the disk.
   logs and screenshots.
 - In Claude Code, delete them with `~/.claude/hooks/sweep-scratch.py --clear <path>...`. It deletes
   only inside a Claude Code scratchpad and refuses any other path, so it needs no confirmation.
-- Anywhere else, the global rules apply as written: files you created yourself in the session's own
-  scratch or temp directory need no confirmation, and `rm -rf` still needs approval.
+- Anywhere else, files you created yourself in the session's own scratch or temp directory need no
+  confirmation, but `rm -rf` still needs approval.
 - Delete only what this work created. Never clear another session's scratch.
 - Tell every agent you start to do the same before it reports.
 
