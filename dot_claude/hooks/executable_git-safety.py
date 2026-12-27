@@ -30,7 +30,7 @@ with `sweep-scratch.py --clear`, which checks the path itself.
 What rule 1 and that allowance let through depends on the directory and branch a
 command runs in. The hook reads those off a plain command line (`cd x && git
 switch -c y && git commit`). On one it can't follow (a subshell, `if`, a loop, a
-here-document, `cd -`, `cd "$DIR"`: see followable) it lets nothing more through
+here-document, `&`, `cd -`, `cd "$DIR"`: see followable) it lets nothing more through
 than it did before it followed any: the commit is judged from the directory the
 line starts in and by the branch checked out now, and `rm -rf` is never allowed.
 
@@ -85,6 +85,14 @@ NOT_LITERAL = re.compile(r"[*?\[\]{}$`~\\]")
 REDIRECTION = re.compile(r"\d*(?:>>?|<)&?(.*)", re.S)
 # dd targets under /dev that are not disks.
 NOT_A_DISK = re.compile(r"of=/dev/(?:null|zero|stdout|stderr|tty|fd/\d+)")
+# What may join two commands of a line the hook follows. Anything else (`&`, which
+# puts the `&&` list before it in a subshell, `(`, `)`, a backtick) ends the following.
+JOINTS = re.compile(r"(?:&&|\|\||[;|\n])*")
+# Words that open or close a block of shell control flow, or a function.
+BLOCK_WORDS = RESERVED | {"}", "for", "case", "select", "function", "coproc",
+                          "fi", "done", "esac"}
+# A git command aimed at a repository other than the one its directory is in.
+OTHER_REPOSITORY = re.compile(r"--git-dir|--work-tree|GIT_DIR=|GIT_WORK_TREE=")
 # Commands whose words are patterns and file names, never a command to run.
 TEXT_SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 
@@ -376,28 +384,29 @@ def repo_root(repo: str) -> str:
 def track_branch_switch(sub: str, args, repo: str):
     """Note the repository whose branch a `git switch` or `git checkout` changes, so a
     commit later on the same command line is judged by the branch it will land on,
-    not the one checked out now. Only a switch that git will carry out counts, since
-    after `;` the commit runs even when the switch fails: a new branch (-c, -b) whose
-    name is free, a forced one (-C, -B), or the one existing local branch named. Two
-    names (`git checkout other-branch file`) restore a file and switch nothing.
+    not the one checked out now. followable() has made sure that commit hangs on the
+    switch with `&&`, so it does not run when git refuses the switch. What is left
+    to tell is a switch from a command that succeeds without one: a new branch
+    (-c, -b) and a branch named to `switch` count; `checkout` takes paths and patch
+    options too, so there only one existing local branch, named alone, counts.
     Going back to a default branch forgets the repository."""
     if not FOLLOWED or sub not in ("switch", "checkout") or "--" in args:
         return
-    created, forced, positional = None, False, []
+    created, positional = None, []
     it = iter(args)
     for arg in it:
         if arg in ("-c", "-C", "--create", "--force-create", "-b", "-B", "--orphan"):
-            created, forced = next(it, None), arg in ("-C", "-B", "--force-create")
+            created = next(it, None)
         elif not arg.startswith("-"):
             positional.append(arg)
     name = created or (positional[0] if len(positional) == 1 else None)
     if not name or "$" in name or "`" in name:
         return
     root = repo_root(repo)
-    exists = run_git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None
     if name in DEFAULT_BRANCHES:
         BRANCHED.discard(root)
-    elif forced or exists != bool(created):
+    elif created or sub == "switch" or (list(args) == [name] and run_git(
+            repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None):
         BRANCHED.add(root)
 
 
@@ -488,42 +497,67 @@ def state_steps(argvs) -> list:
     return steps
 
 
-def followable(cmd: str) -> bool:
+def followable(cmd: str, start: str) -> bool:
     """True if the directory and branch each command of cmd runs in can be read off
-    it: a plain run of commands, where every `cd` and `pushd` names its directory
-    and every branch switch its branch, each as a step of its own. False for
-    anything the hook would have to run a shell to follow: a subshell or
-    substitution, `if`, a loop or `{ }`, a here-document (its body may be another
-    shell's commands), `cd -`, `popd`, `cd "$DIR"`, and a `cd` or switch behind `||`
-    or in a pipeline. After a `cd` or switch that runs only if the command before
-    it succeeds (`a && cd x`), the rest of the line has to hang on it with `&&` too:
-    past a `;` the next command runs wherever the line is by then. And the plain
-    split below has to find the same steps as this quote-aware one, since it is the
-    one that follows them: it also sees a `cd` inside quoted text."""
+    it, starting in `start`. That takes a plain run of commands:
+
+      - joined by `&&`, `;`, newlines, pipes and `||` only (JOINTS), with no
+        here-document, whose body may be another shell's commands, and no `if`,
+        loop, `{ }` or function (BLOCK_WORDS);
+      - where each `cd` or `pushd` is the command word, names one directory that
+        the hook can read (not `-`, `"$DIR"` or a glob) and that is there, and is a
+        step of its own, not behind `||` or in a pipeline. `popd` never is;
+      - where each `git switch` or `git checkout` is the command word too (not after
+        `ssh`, `echo` or `time`) and does not go back with `-` or `@{-1}`;
+      - where no git command names another repository (OTHER_REPOSITORY);
+      - where, after a branch switch, or after a `cd` that runs only if the command
+        before it succeeds (`a && cd x`), the rest of the line hangs on it with `&&`
+        or a pipe: past a `;` the next command runs even when that step did not;
+      - where no `cd` or switch stands on a line after a `#`, which the hook does not
+        tell from a comment;
+      - and where the plain split finds the same steps as this quote-aware one. The
+        plain split is the one that follows them, and it also sees a `cd` inside
+        quoted text.
+    """
     try:
         argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
     except ValueError:
         return False
-    chained = False
+    cwd, chained, commented = start, False, False
     for argv in argvs:
-        if argv.heredoc or set(argv.before + argv.after) & set("()`"):
+        if argv.heredoc or argv[0] in BLOCK_WORDS:
             return False
-        if argv[0] in RESERVED or (chained and argv.before.replace("\n", "") != "&&"):
+        if not (JOINTS.fullmatch(argv.before) and JOINTS.fullmatch(argv.after)):
             return False
-        name, args = command_name(argv[0]), argv[1:]
+        if chained and argv.before.replace("\n", "") not in ("&&", "|"):
+            return False
+        if any(OTHER_REPOSITORY.match(word) for word in argv):
+            return False
+        commented = ((commented and "\n" not in argv.before)
+                     or any(word.startswith("#") for word in argv))
+        name = command_name(argv[0])
+        sub, _, sub_args, _ = parse_git(argv)
         if name in ("cd", "pushd", "popd"):
-            if name == "popd" or len(args) > 1 or (name == "pushd" and not args):
+            if name == "popd" or len(argv) > 2 or (name == "pushd" and len(argv) < 2):
                 return False
-            if not (in_sequence(argv) and all(readable_directory(a) for a in args)):
+            target = argv[1] if len(argv) > 1 else "~"
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
+            if not (readable_directory(target) and os.path.isdir(cwd)):
                 return False
-        elif any(command_name(a) in ("cd", "pushd", "popd") for a in args):
+            chains = "&&" in argv.before
+        elif any(command_name(a) in ("cd", "pushd", "popd") for a in argv[1:]):
             return False  # `builtin cd x`, `FOO=1 cd x`: a `cd` the hook does not follow
-        elif parse_git(argv)[0] in ("switch", "checkout"):
-            if "-" in argv or not in_sequence(argv):
+        elif sub in ("switch", "checkout"):
+            if not is_git(argv[command_index(argv)]):
                 return False
+            if any(a == "-" or "@{" in a for a in sub_args):
+                return False  # the branch before, which the hook can't name
+            chains = True
         else:
             continue
-        chained = chained or "&&" in argv.before
+        if commented or not in_sequence(argv):
+            return False
+        chained = chained or chains
     plain = [tokens for tokens in map(tokenize, split_segments(cmd)) if tokens]
     return state_steps(argvs) == state_steps(plain)
 
@@ -548,7 +582,8 @@ def track_shell_state(argv):
     name = command_name(argv[0])
     if name in ("cd", "pushd"):
         target = argv[1] if len(argv) > 1 else "~"
-        CWD = os.path.join(CWD, os.path.expanduser(target))
+        # normpath: `cd link && cd ..` goes back by name, as the shell does.
+        CWD = os.path.normpath(os.path.join(CWD, os.path.expanduser(target)))
     elif name == "export":
         for arg in argv[1:]:
             m = ASSIGNMENT.fullmatch(arg)
@@ -988,7 +1023,7 @@ def judge(envelope, cmd: str) -> None:
     """Run every check on cmd. A deny exits at once; asks collect in ASKS."""
     global FOLLOWED
     start = start_dir(envelope)
-    FOLLOWED = followable(cmd)
+    FOLLOWED = followable(cmd, start)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
     # segments the plain split below can't parse. The plain split stays too, so

@@ -480,6 +480,8 @@ TEXT_NOT_COMMANDS = {
             "systemctl show --property MainPID nginx | cut -d= -f2",
             "ssh web1 'systemctl show -p ActiveState --value nginx'",
             "ssh web1 'systemctl show -p ActiveState nginx; uptime'",
+            "systemctl show -p ActiveState 'nginx.service'",
+            "ssh web1 \"systemctl show -p ActiveState 'nginx.service'\" -p 2222",
         ],
         [
             ("systemctl show -p Environment nginx", "systemctl show"),
@@ -492,6 +494,12 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show nginx -p ActiveState -p \"$PROP\"", "systemctl show"),
             ("ssh web1 'systemctl show nginx -p ActiveState -p \"Environment\"'",
              "systemctl show"),
+            # Quotes inside the command only wrap its words; the list goes on after them.
+            ("ssh web1 \"systemctl show -p ActiveState 'nginx' -p Environment\"",
+             "systemctl show"),
+            ("ssh web1 'systemctl show -p ActiveState \"nginx\" -p Environment'",
+             "systemctl show"),
+            ("systemctl show -p ActiveState 'nginx' -p Environment", "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
             # A -p that belongs to another command says nothing about this one.

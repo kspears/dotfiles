@@ -463,17 +463,31 @@ def without_data_words(cmd: str) -> str:
 
 # --- systemctl show (text-based) ---------------------------------------------------
 # The rest of the simple command, as far as the hook can tell where it ends.
-SYSTEMCTL_SHOW = re.compile(r"""\bsystemctl\s+show\b([^\n;&|)`'"]*)""", re.I)
+SYSTEMCTL_SHOW = re.compile(r"\bsystemctl\s+show\b([^\n;&|)`]*)", re.I)
 SHOWN_PROPERTY = re.compile(r"(?<!\S)(?:-[pP]|--property)(?:=|[ \t]*)(\S*)")
+QUOTE_OR_ESCAPE = re.compile(r"""\\.|['"]""", re.S)
 
 
 def systemctl_shows_environment(text: str) -> bool:
     """`systemctl show`, unless it names the properties to print and none of them is
     an Environment one: `systemctl show -p ActiveState,SubState nginx` is how a
-    unit's state is read. A property list the hook can't read, because it is quoted
-    or a variable (`-p "$PROPS"`), counts as one that may name it."""
+    unit's state is read. A property list the hook can't read, such as a variable
+    (`-p "$PROPS"`), counts as one that may name it.
+
+    The command ends where the quoted string it stands in ends
+    (`ssh host 'systemctl show unit' -p 22`); quotes inside it only wrap its words
+    (`ssh host "systemctl show -p ActiveState 'unit' -p Environment"`)."""
+    quote, pos = "", 0  # the quote that is open at pos
     for m in SYSTEMCTL_SHOW.finditer(text):
-        named = SHOWN_PROPERTY.findall(m.group(1))
+        for q in QUOTE_OR_ESCAPE.finditer(text, pos, m.start()):
+            mark = q.group()[-1] if quote == "'" else q.group()
+            if mark == quote:
+                quote = ""
+            elif not quote and mark in "'\"":
+                quote = mark
+        pos = m.start()
+        args = m.group(1).partition(quote)[0] if quote else m.group(1)
+        named = SHOWN_PROPERTY.findall(args.replace("'", "").replace('"', ""))
         if not named or any(not re.fullmatch(r"[\w,]+", names)
                             or "environment" in names.lower() for names in named):
             return True

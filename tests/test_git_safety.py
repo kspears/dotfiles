@@ -658,14 +658,18 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
 
     def test_commit_after_leaving_the_default_branch_is_allowed(self):
         git(self.main, "branch", "feat/existing")
+        os.makedirs(os.path.join(self.main, "src"))
         for command in (
             "git switch -c feat/y && git commit -m 'msg'",
+            "git switch -c feat/y && git add . && git commit -m 'msg' 2>&1 | tail -3",
             "git checkout -b feat/y && git add . && git commit -m 'msg'",
-            "git switch --create feat/y; git commit -m 'msg'",
+            "git switch --create feat/y &&\n  git commit -m 'msg'",
             "git stash && git checkout -B feat/y origin/main && git stash pop && git commit -am x",
             "git switch feat/existing && git commit -m 'msg'",
             "git checkout feat/existing && git commit -m 'msg'",
             "cd src 2>/dev/null; git switch -c feat/y && git commit -m 'msg'",
+            "# Branch, then commit\ngit switch -c feat/y && git commit -m 'msg'",
+            "GIT_AUTHOR_NAME=x git switch -c feat/y && git commit -m 'msg'",
         ):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command, cwd=self.main)
@@ -692,13 +696,37 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             'git switch -c "$BRANCH" && git commit -m msg',
             # Two names restore a file from the other branch and switch nothing.
             "git checkout feat/existing README.md && git commit -m 'msg'",
-            # A switch that git refuses: the name is taken, or there is no such branch.
+            # A switch that git may refuse (the name is taken, there is no such branch or
+            # start point), with a commit that runs anyway after `;` or a newline.
             "git switch -c feat/existing; git add .; git commit -m 'msg'",
             "git checkout -b feat/existing\ngit commit -m 'msg'",
             "git switch feat/missing; git commit -m 'msg'",
+            "git checkout -b feat/y origin/nope\ngit commit -m 'msg'",
+            "git branch feat/y; git switch -c feat/y; git commit -m 'msg'",
+            "git switch -c feat/y && git add .; git commit -m 'msg'",
+            "git switch -c feat/y && git add . || true && git commit -m 'msg'",
+            # A cd to a directory that is not there, before the switch.
+            "cd nowhere 2>/dev/null; git switch -c feat/y && git commit -m 'msg'",
+            # A switch inside a function, a loop or a block.
+            "function go {\n  git switch -c feat/y\n}\ngit commit -m 'msg'",
+            "for b in feat/y; do git switch -c feat/y; done; git commit -m 'msg'",
+            # checkout with a patch option restores hunks and switches nothing.
+            "git checkout -p feat/existing && git commit -m 'msg'",
+            # A switch that is only a word of another command, or of a comment.
+            "# git switch -c feat/y\ngit commit -m 'msg'",
+            "# git checkout -b feat/y was run earlier\ngit commit -m 'msg'",
+            "# next; git switch -c feat/y && git commit -m 'msg'",
+            "ssh host git switch -c feat/y && git commit -m 'msg'",
+            "docker exec app git checkout -b feat/y && git commit -m 'msg'",
+            "echo git switch -c feat/y; git commit -m 'msg'",
+            # One that runs in the background, in a subshell of its own.
+            "git switch -c feat/y && npm run dev &\ngit commit -m 'msg'",
+            # Another repository's, by --git-dir.
+            f"git --git-dir={other}/.git --work-tree={other} switch -c feat/y && git commit -m x",
             # Back to the branch before, which the hook can't name.
             "git switch -c feat/y && git switch - && git commit -m 'msg'",
             "git checkout -b feat/y && git commit -m a && git checkout - && git commit -m b",
+            "git switch -c feat/y && git switch @{-1} && git commit -m 'msg'",
             # A switch that may not have run, or ran in a subshell or a pipeline.
             "git switch -c feat/y || true; git commit -m 'msg'",
             "git switch -c feat/y | cat; git commit -m 'msg'",
@@ -710,6 +738,8 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
 
     def test_a_cd_the_hook_cannot_follow_is_judged_from_the_start(self):
+        os.makedirs(os.path.join(self.feature, "sub"))
+        os.symlink(os.path.join(self.feature, "sub"), os.path.join(self.main, "link"))
         # Each of these commits in `main`, though the line names the feature checkout.
         for command in (
             f"cd /tmp && cd - && git commit -m 'msg'",
@@ -727,6 +757,23 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             # Quoted text that only looks like a cd or a switch.
             f'echo "; cd {self.feature} ;"; git commit -m msg',
             'echo "; git switch -c feat/y ;"; git commit -m msg',
+            # The cd runs in the background list's subshell, not in the line's shell.
+            f"cd {self.feature} && npm run dev &\ngit commit -m 'msg'",
+            f"cd {self.feature} && npm run dev > log 2>&1 &\nsleep 2\ngit commit -m 'msg'",
+            f"cd {self.feature} && npm run dev & git commit -m 'msg'",
+            # A cd in a comment.
+            f"# cd {self.feature}\ngit commit -m 'msg'",
+            f"# first; cd {self.feature}\ngit commit -m 'msg'",
+            # Through a link and back by name: the shell is in `main` again.
+            "cd link && cd .. && git commit -m 'msg'",
+            # A cd inside a function that is never called.
+            f"function go {{\n  cd {self.feature}\n}}\ngit commit -m 'msg'",
+            # A commit aimed back at this repository from the other directory.
+            f"cd {self.feature} && GIT_DIR={self.main}/.git GIT_WORK_TREE={self.main} "
+            "git commit -m 'msg'",
+            f"cd {self.feature} && export GIT_DIR={self.main}/.git && git commit -m 'msg'",
+            f"cd {self.feature} && git --git-dir={self.main}/.git --work-tree={self.main} "
+            "commit -m 'msg'",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
@@ -736,6 +783,8 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             f"test -d . && cd {self.feature} && git add . && git commit -m 'msg'",
             f"git fetch && git switch -c feat/y &&\n  git commit -m 'msg'",
             f"ls; cd {self.feature}; git status | head; git commit -m 'msg'",
+            f"# Commit in the feature checkout\ncd {self.feature}\ngit commit -m 'msg'",
+            f"cd {self.feature} && git diff --quiet || git commit -m 'msg'",
         ):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command, cwd=self.main)
@@ -967,6 +1016,7 @@ class RegenerableDeleteTest(GitSafetyTestCase):
                 self.assertAsked(command, mentions="rm -rf")
 
     def test_a_line_the_hook_cannot_follow_still_blocks(self):
+        os.symlink(os.path.join(self.feature, "web"), os.path.join(self.loose, "link"))
         # The delete may run somewhere other than where the hook would look.
         elsewhere = (
             f"pushd {self.feature} && popd && rm -rf node_modules",
@@ -976,6 +1026,9 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             f"cd {self.feature} | cat; rm -rf node_modules",
             f"test -f flag && cd {self.feature}; rm -rf node_modules",
             f'echo "; cd {self.feature} ;"; rm -rf node_modules',
+            f"cd {self.feature} && npm run dev &\nrm -rf node_modules",
+            f"# cd {self.feature}\nrm -rf node_modules",
+            "cd link && cd .. && rm -rf node_modules",
         )
         here = (
             f"if true; then cd {self.loose}; rm -rf node_modules; fi",
