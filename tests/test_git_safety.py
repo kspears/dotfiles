@@ -672,6 +672,7 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
 
     def test_commit_on_the_default_branch_is_still_denied_around_a_switch(self):
         other = make_repo(self.tmp, "other")
+        git(self.main, "branch", "feat/existing")
         write(self.main, "README.md", "x\n")
         git(self.main, "add", "README.md")
         git(self.main, "commit", "-q", "-m", "readme")
@@ -689,10 +690,47 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             "git checkout -b master && git commit -m 'msg'",
             # A branch name the hook can't read.
             'git switch -c "$BRANCH" && git commit -m msg',
+            # Two names restore a file from the other branch and switch nothing.
+            "git checkout feat/existing README.md && git commit -m 'msg'",
+            # A switch that git refuses: the name is taken, or there is no such branch.
+            "git switch -c feat/existing; git add .; git commit -m 'msg'",
+            "git checkout -b feat/existing\ngit commit -m 'msg'",
+            "git switch feat/missing; git commit -m 'msg'",
+            # Back to the branch before, which the hook can't name.
+            "git switch -c feat/y && git switch - && git commit -m 'msg'",
+            "git checkout -b feat/y && git commit -m a && git checkout - && git commit -m b",
+            # A switch that may not have run, or ran in a subshell or a pipeline.
+            "git switch -c feat/y || true; git commit -m 'msg'",
+            "git switch -c feat/y | cat; git commit -m 'msg'",
+            f"(cd {other} && git switch -c feat/y) && git commit -m 'msg'",
+            f'cd "$OTHER" && git switch -c feat/y && cd {self.main} && git commit -m msg',
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
+
+    def test_a_cd_the_hook_cannot_follow_is_judged_from_the_start(self):
+        # Each of these commits in `main`, though the line names the feature checkout.
+        for command in (
+            f"cd /tmp && cd - && git commit -m 'msg'",
+            f"cd {self.feature} && git status && cd - && git commit -m 'msg'",
+            f"pushd {self.feature} && popd && git commit -m 'msg'",
+            f"(git fetch && cd {self.feature} && git pull) && git commit -m 'msg'",
+            f"(echo hi && cd {self.feature} && ls); git commit -m 'msg'",
+            f"if true; then cd {self.feature}; fi; git commit -m 'msg'",
+            f"cd {self.feature} || true; git commit -m 'msg'",
+            f"cd {self.feature}/missing; git commit -m 'msg'",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, cwd=self.main, mentions="'main'")
+                self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
+        # And where the hook can't follow, it does not deny more than it did either.
+        for command in (
+            f"(cd {self.main} && git status); git commit -m 'msg'",
+            f"cd {self.main} && cd - && git commit -m 'msg'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command, cwd=self.feature)
 
 
 class StagedDeletionTest(GitSafetyTestCase):
@@ -719,20 +757,19 @@ class StagedDeletionTest(GitSafetyTestCase):
 
 
 class DestructiveFixesTest(GitSafetyTestCase):
-    def test_truncate_and_mkfs_as_a_plain_word_are_allowed(self):
+    def test_truncate_and_mkfs_as_a_searched_word_are_allowed(self):
         for command in (
             "grep truncate notes.md",
             "grep -rn 'truncate' src/ | head",
-            "echo truncate the log by hand",
-            "git log --grep truncate",
+            "git log --oneline | grep -i truncate",
             "rg -n mkfs docs/",
-            "man mkfs.ext4",
+            "if grep -q mkfs.ext4 setup.sh; then echo found; fi",
             "python3 -c 'f.truncate(0)'",
         ):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command)
 
-    def test_truncate_and_mkfs_as_the_command_still_block(self):
+    def test_truncate_and_mkfs_as_a_command_still_block(self):
         for command in (
             "truncate -s 0 app.log",
             "sudo truncate -s 0 app.log",
@@ -743,6 +780,13 @@ class DestructiveFixesTest(GitSafetyTestCase):
             "ssh host 'truncate -s 0 /var/log/app.log'",
             "ssh host truncate -s 0 /var/log/app.log",
             "bash -c 'truncate -s 0 app.log'",
+            # Run by another command, which only a search for text rules out.
+            "find . -name '*.log' -exec truncate -s 0 {} +",
+            "docker exec app truncate -s 0 /var/log/app.log",
+            "kubectl exec pod -- truncate -s 0 /var/log/app.log",
+            "eval truncate -s 0 app.log",
+            "grep -l ERROR *.log | xargs truncate -s 0",
+            "grep -q x notes.md && truncate -s 0 notes.md",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="truncate")
@@ -752,6 +796,9 @@ class DestructiveFixesTest(GitSafetyTestCase):
             "sudo mkfs.ext4 /dev/sdb1",
             "sudo -n /sbin/mkfs -t ext4 /dev/sdb1",
             "ssh host 'sudo mkfs.xfs /dev/sdb1'",
+            "find /dev -name sdb1 -exec mkfs.ext4 {} ;",
+            "docker run --privileged image mkfs.ext4 /dev/sdb1",
+            "grep -q sdb1 /proc/partitions && mkfs.ext4 /dev/sdb1",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="mkfs")
@@ -780,7 +827,14 @@ class DestructiveFixesTest(GitSafetyTestCase):
                         "git clean -fdx --dry-run", "git clean -n -x -f"):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command)
-        for command in ("git clean -fd", "git clean -f -x", "git clean -ffdx"):
+        for command in (
+            "git clean -fd", "git clean -f -x", "git clean -ffdx",
+            # An `n` that is not git clean's own -n: -e's pattern, another command's option.
+            "git clean -fd -e.env", "git clean -fdx -enode_modules", "git clean -fd -e notes",
+            "git clean -fde nightly", "git clean -fd --exclude nightly",
+            "sudo -n git clean -fdx", "nice -n 10 git clean -fd",
+            "ls | xargs -n1 -I{} git -C {} clean -fdx", "git clean -fd -- -n",
+        ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="git clean")
                 self.assertAsked(command, mentions="git clean")
@@ -896,6 +950,32 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="rm -rf")
                 self.assertAsked(command, mentions="rm -rf")
+
+    def test_a_line_the_hook_cannot_follow_still_blocks(self):
+        # The delete may run somewhere other than where the hook would look.
+        elsewhere = (
+            f"pushd {self.feature} && popd && rm -rf node_modules",
+            f"cd {self.feature} && cd - && rm -rf node_modules",
+            f"(echo hi && cd {self.feature} && ls); rm -rf node_modules",
+            f"cd {self.feature} || true; rm -rf node_modules",
+            f"cd {self.feature} | cat; rm -rf node_modules",
+        )
+        here = (
+            f"if true; then cd {self.loose}; rm -rf node_modules; fi",
+            f"{{ cd {self.loose} && rm -rf node_modules; }}",
+            f"builtin cd {self.loose} && rm -rf node_modules",
+            'cd "$DIR" && rm -rf node_modules',
+            "cd -P web && rm -rf node_modules",
+            # A here-document's lines may be another machine's commands.
+            "ssh host <<'EOF'\nrm -rf node_modules\nEOF",
+            "ssh host bash -s <<'EOF'\nrm -rf build\nEOF",
+            "docker exec -i app sh <<'EOF'\nrm -rf node_modules\nEOF",
+        )
+        for cwd, commands in ((self.loose, elsewhere), (self.feature, here)):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertDenied(command, cwd=cwd, mentions="rm -rf")
+                    self.assertAsked(command, cwd=cwd, mentions="rm -rf")
 
     def test_directory_holding_a_tracked_file_still_blocks(self):
         # git does not report a directory as ignored once a file in it is tracked.

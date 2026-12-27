@@ -123,6 +123,31 @@ class NestedArgvTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual([argv.nested for argv in command_argvs(command)], nested)
 
+    def test_each_command_knows_what_joins_it_to_its_neighbours(self):
+        cases = {
+            "cd web && ls": [("", "&&"), ("&&", "\n")],
+            "cd web 2>/dev/null; ls | head": [("", ";"), (";", "|"), ("|", "\n")],
+            "cd web || exit 1": [("", "||"), ("||", "\n")],
+            "(cd web && ls)\nls": [("(", "&&"), ("&&", ")\n"), (")\n", "\n")],
+            "sleep 5 & ls": [("", "&"), ("&", "\n")],
+            'git commit -m "a (b) && c | d"': [("", "\n")],
+        }
+        for command, joins in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual([(argv.before, argv.after) for argv in command_argvs(command)],
+                                 joins)
+
+    def test_a_here_document_marks_the_command_it_feeds(self):
+        cases = {
+            "ssh host <<'EOF'\nls\nEOF": [True, False, False],
+            "cat <<< text && ls": [True, False],
+            "cat < notes.md > copy.md": [False],
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"": [False, True],
+        }
+        for command, fed in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual([argv.heredoc for argv in command_argvs(command)], fed)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,13 @@ the flag every rule denies.
 allowed without asking (see only_regenerable). Anything in a scratchpad is deleted
 with `sweep-scratch.py --clear`, which checks the path itself.
 
+What rule 1 and that allowance let through depends on the directory and branch a
+command runs in. The hook reads those off a plain command line (`cd x && git
+switch -c y && git commit`). On one it can't follow (a subshell, `if`, a loop, a
+here-document, `cd -`, `cd "$DIR"`: see followable) it lets nothing more through
+than it did before it followed any: the commit is judged from the directory the
+line starts in and by the branch checked out now, and `rm -rf` is never allowed.
+
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
 global options (`git -C /path commit`) don't slip past. A here-document that only
 writes a file is not read as commands (see strip_file_heredocs). Fails OPEN on
@@ -42,7 +49,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name,
+    RESERVED, allow, bash_command, command_argvs, command_index, command_name,
     quoted_substitutions, read_payload, strip_file_heredocs,
 )
 from _hookio import ask as _ask  # noqa: E402
@@ -59,6 +66,11 @@ CWD = "."
 SHELL_ENV = {}
 NEW_ALIASES = {}
 BRANCHED = set()
+# True when followable() says CWD and BRANCHED can be relied on to let a command
+# through. When it is False they let nothing through: a commit is judged from where
+# the command line starts and by the branch checked out now, and no `rm -rf` is
+# allowed, as before the hook followed either.
+FOLLOWED = False
 DEFAULT_BRANCHES = ("main", "master")
 
 # Directories a build or an install recreates. `rm -rf` of one is allowed when its
@@ -73,6 +85,8 @@ NOT_LITERAL = re.compile(r"[*?\[\]{}$`~\\]")
 REDIRECTION = re.compile(r"\d*(?:>>?|<)&?(.*)", re.S)
 # dd targets under /dev that are not disks.
 NOT_A_DISK = re.compile(r"of=/dev/(?:null|zero|stdout|stderr|tty|fd/\d+)")
+# Commands whose words are patterns and file names, never a command to run.
+TEXT_SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 
 # The only variables the hook's own git calls take from the command it is judging:
 # those that decide which config git reads. Any other could make git run something
@@ -241,20 +255,13 @@ def start_dir(envelope) -> str:
 
 def resolve_repo(repo_c, start: str) -> str:
     """The directory a git command runs in: its -C, read from where the command line
-    has `cd`-ed to. A `cd` the hook can't read (`cd "$DIR"`) falls back to `start`.
-    A directory the command line `cd`-ed into that doesn't exist yet (`mkdir x &&
-    cd x`) falls back to its nearest existing parent, whose repository git would
-    find. A -C the hook can't read or that isn't there, and a missing `start`, are
-    returned as they are: the hook's own git call fails there and the commit is
-    allowed, as it always has been."""
-    path = start if "$" in CWD or "`" in CWD else CWD
-    if repo_c:
-        return os.path.join(path, os.path.expanduser(repo_c))
-    if not os.path.isdir(start):
-        return path
-    while not os.path.isdir(path) and os.path.dirname(path) != path:
-        path = os.path.dirname(path)
-    return path
+    has `cd`-ed to. Where the hook can't follow the line, and where that directory
+    is not there (the `cd` fails, or `mkdir x && cd x` has yet to run), it is read
+    from `start`, as it was before the hook followed `cd`. A -C the hook can't read
+    or that isn't there, and a missing `start`, are returned as they are: the hook's
+    own git call fails there and the commit is allowed, as it always has been."""
+    path = CWD if FOLLOWED and os.path.isdir(CWD) else start
+    return os.path.join(path, os.path.expanduser(repo_c)) if repo_c else path
 
 
 def run_git(repo: str, *args, env=None):
@@ -369,26 +376,28 @@ def repo_root(repo: str) -> str:
 def track_branch_switch(sub: str, args, repo: str):
     """Note the repository whose branch a `git switch` or `git checkout` changes, so a
     commit later on the same command line is judged by the branch it will land on,
-    not the one checked out now. Only a branch the hook can read counts: created
-    with -c/-b, named to `switch`, or an existing local branch named to `checkout`
-    (which also takes paths). Going back to a default branch forgets the repository."""
-    if sub not in ("switch", "checkout") or "--" in args:
+    not the one checked out now. Only a switch that git will carry out counts, since
+    after `;` the commit runs even when the switch fails: a new branch (-c, -b) whose
+    name is free, a forced one (-C, -B), or the one existing local branch named. Two
+    names (`git checkout other-branch file`) restore a file and switch nothing.
+    Going back to a default branch forgets the repository."""
+    if not FOLLOWED or sub not in ("switch", "checkout") or "--" in args:
         return
-    created, positional = None, []
+    created, forced, positional = None, False, []
     it = iter(args)
     for arg in it:
         if arg in ("-c", "-C", "--create", "--force-create", "-b", "-B", "--orphan"):
-            created = next(it, None)
+            created, forced = next(it, None), arg in ("-C", "-B", "--force-create")
         elif not arg.startswith("-"):
             positional.append(arg)
-    name = created or (positional[0] if positional else None)
+    name = created or (positional[0] if len(positional) == 1 else None)
     if not name or "$" in name or "`" in name:
         return
     root = repo_root(repo)
+    exists = run_git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None
     if name in DEFAULT_BRANCHES:
         BRANCHED.discard(root)
-    elif created or sub == "switch" or run_git(
-            repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None:
+    elif forced or exists != bool(created):
         BRANCHED.add(root)
 
 
@@ -450,6 +459,51 @@ def check_force_push(flags, push_args):
         # A leading '+' on a refspec (git push origin +main) force-updates that ref.
         if arg.startswith("+"):
             return gate(f"the '+' refspec {arg!r} makes this a force-push of that ref.")
+
+
+def readable_directory(arg: str) -> bool:
+    """True if arg is a directory name the hook can read off the command line: not an
+    option, `-`, a stack entry (`+1`), a variable, a substitution or a glob."""
+    rest = arg[2:] if arg.startswith("~/") else arg
+    return arg == "~" or not (arg.startswith(("-", "+")) or NOT_LITERAL.search(rest))
+
+
+def in_sequence(argv) -> bool:
+    """True if argv runs after the command before it and before the one after it, in
+    the same shell: joined by `&&`, `;` or a newline, not by a pipe, `||` or `&`."""
+    return all(joint.replace("\n", "").replace(";", "") in ("", "&&")
+               for joint in (argv.before, argv.after))
+
+
+def followable(cmd: str) -> bool:
+    """True if the directory and branch each command of cmd runs in can be read off
+    it: a plain run of commands, where every `cd` and `pushd` names its directory
+    and every branch switch its branch, each as a step of its own. False for
+    anything the hook would have to run a shell to follow: a subshell or
+    substitution, `if`, a loop or `{ }`, a here-document (its body may be another
+    shell's commands), `cd -`, `popd`, `cd "$DIR"`, and a `cd` or switch behind `||`
+    or in a pipeline."""
+    try:
+        argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
+    except ValueError:
+        return False
+    for argv in argvs:
+        if argv.heredoc or set(argv.before + argv.after) & set("()`"):
+            return False
+        if argv[0] in RESERVED:
+            return False
+        name, args = command_name(argv[0]), argv[1:]
+        if name in ("cd", "pushd", "popd"):
+            if name == "popd" or len(args) > 1 or (name == "pushd" and not args):
+                return False
+            if not (in_sequence(argv) and all(readable_directory(a) for a in args)):
+                return False
+        elif any(command_name(a) in ("cd", "pushd", "popd") for a in args):
+            return False  # `builtin cd x`, `FOO=1 cd x`: a `cd` the hook does not follow
+        elif parse_git(argv)[0] in ("switch", "checkout"):
+            if "-" in argv or not in_sequence(argv):
+                return False
+    return True
 
 
 def reset_shell_state(cwd: str, aliases: bool = True):
@@ -762,14 +816,30 @@ def strip_message_args(tokens):
     return out
 
 
-def command_words(toks):
-    """The words of toks that name a command being run: the command word, and after a
-    wrapper such as sudo, xargs or ssh, every later word, since the hook does not
-    parse their options. `grep truncate notes.md` names none."""
+def searches_text(toks) -> bool:
+    """True if toks is a search for text, whose words are patterns and file names and
+    never a command to run: `grep truncate notes.md`."""
     i = command_index(toks)
-    if i < len(toks) and command_name(toks[i]) in WRAPPERS:
-        return toks[i:]
-    return toks[i:i + 1]
+    return i < len(toks) and command_name(toks[i]) in TEXT_SEARCHERS
+
+
+def clean_dry_run(args) -> bool:
+    """True if `git clean`'s own arguments ask for a dry run. Only they are read (not
+    the `-n` of a `sudo -n` before git), and -e's pattern is no option: `-e.env`."""
+    it = iter(args)
+    for arg in it:
+        if arg == "--":
+            break
+        if arg == "--dry-run":
+            return True
+        if arg == "--exclude":
+            next(it, None)
+        letters, pattern, attached = short_letters(arg).partition("e")
+        if "n" in letters:
+            return True
+        if pattern and not attached:
+            next(it, None)
+    return False
 
 
 def rm_targets(args):
@@ -830,7 +900,8 @@ def check_destructive(tokens, local=False):
         flags = [x for x in toks[i + 1:] if x.startswith("-")]
         if not (has_recursive(flags) and has_force(flags)):
             continue
-        if local and i == command_index(toks) and only_regenerable(rm_targets(toks[i + 1:])):
+        if (local and FOLLOWED and i == command_index(toks)
+                and only_regenerable(rm_targets(toks[i + 1:]))):
             continue
         gate("`rm -rf`-style recursive force delete: nothing brings the files back. "
              "(A path inside a Claude Code scratchpad is deleted with "
@@ -840,8 +911,9 @@ def check_destructive(tokens, local=False):
     if any(t.startswith("of=/dev/") and not NOT_A_DISK.fullmatch(t) for t in toks):
         deny("`dd` writing to a block device (of=/dev/*) is disabled without approval.")
 
-    # truncate / mkfs as the command, not as a word in another command's arguments
-    for t in command_words(toks):
+    # truncate / mkfs as any word, since `sudo`, `xargs`, `find -exec` and a container
+    # exec run it too; but not as a word of a text search
+    for t in () if searches_text(toks) else toks:
         base = command_name(t)
         if base == "mkfs" or base.startswith("mkfs."):
             deny("`mkfs` (filesystem creation) is disabled without approval.")
@@ -849,13 +921,12 @@ def check_destructive(tokens, local=False):
             gate("`truncate` can zero out files.")
 
     # git reset --hard / git clean -fd
-    sub = parse_git(toks)[0]
+    sub, _, sub_args, _ = parse_git(toks)
     if sub == "reset" and "--hard" in toks:
         gate("`git reset --hard` discards uncommitted changes for good.")
     if sub == "clean":
         flags = [x for x in toks if x.startswith("-")]
-        dry_run = "--dry-run" in flags or any("n" in short_letters(f) for f in flags)
-        if has_force(flags) and not dry_run and any(
+        if has_force(flags) and not clean_dry_run(sub_args) and any(
             ("d" in short_letters(f) or "x" in short_letters(f)) for f in flags
         ):
             gate("`git clean -fd/-fx` deletes untracked files for good.")
@@ -893,7 +964,9 @@ def main() -> None:
 
 def judge(envelope, cmd: str) -> None:
     """Run every check on cmd. A deny exits at once; asks collect in ASKS."""
+    global FOLLOWED
     start = start_dir(envelope)
+    FOLLOWED = followable(cmd)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
     # segments the plain split below can't parse. The plain split stays too, so

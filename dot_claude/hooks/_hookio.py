@@ -105,8 +105,12 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 class Argv(list):
     """The words of one simple command. `nested` is True for one found inside another
     command's quoted argument (`sh -c`, `ssh`, `eval`) or inside a substitution: it
-    may run on another machine or in another directory than the command line does."""
+    may run on another machine or in another directory than the command line does.
+    `before` and `after` are the punctuation around it (`&&`, `|`, `(`), without
+    redirections; `heredoc` is True when it is fed a here-document or here-string."""
     nested = False
+    before = after = ""
+    heredoc = False
 
 
 def lead_index(argv) -> int:
@@ -282,9 +286,10 @@ def strip_file_heredocs(cmd: str) -> str:
 
       - `cat` with its output sent to a file, or `tee`, is the command it feeds,
         directly: no wrapper before it, and no pipe after it on that line;
-      - the command line does not name that file again, so nothing on it can run
-        the file (`cat > x.sh <<EOF`, then `bash x.sh`). Handing it to git, gh or
-        glab as a message file (`git commit -F msg.txt`) is the one use allowed;
+      - the command line does not name that file again, as a line that runs it does
+        (`cat > x.sh <<EOF`, then `bash x.sh`). Handing it to git, gh or glab as a
+        message file (`git commit -F msg.txt`) is the one use allowed. A file run
+        without being named (`cat > Makefile`, then `make`) is not seen;
       - it stands at the top level of the command line, not inside quotes, `$(...)`,
         backticks or parentheses, and is the only here-document on its line;
       - the shell runs nothing in the body: the delimiter is quoted, or the body
@@ -383,7 +388,7 @@ def _plain_argvs(cmd: str, fallback: bool):
         if not fallback:
             raise
         tokens = re.findall(r"[^\s;&|()<>`]+|\n", cmd)
-    argv, redirect_target = Argv(), False
+    argv, redirect_target, before = Argv(), False, ""
     for tok in tokens + ["\n"]:
         if not tok or tok.strip(_PUNCT):  # a word ('' is a quoted empty argument)
             if redirect_target:
@@ -394,11 +399,14 @@ def _plain_argvs(cmd: str, fallback: bool):
         if set(tok) <= _REDIRECT and ("<" in tok or ">" in tok):
             if argv and argv[-1].isdigit():
                 argv.pop()  # the fd in 2>&1
+            argv.heredoc = argv.heredoc or "<<" in tok
             redirect_target = True
             continue
         redirect_target = False
         if not argv:
+            before += tok
             continue
+        argv.before, argv.after, before = before, tok, tok
         yield argv
         if _runs_commands(argv):
             for arg in argv:
