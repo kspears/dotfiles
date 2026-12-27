@@ -656,10 +656,17 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
         self.assertAllowedBothWays("git commit -m 'msg'", cwd=sub)
         self.assertAllowedBothWays("cd src && git commit -m 'msg'", cwd=self.main)
 
-    def test_commit_after_leaving_the_default_branch_is_allowed(self):
+    def test_commit_on_the_default_branch_is_still_denied_around_a_switch(self):
+        """The hook judges a commit by the branch checked out when it runs. It does
+        not guess what a `git switch` or `git checkout` on the same line does to it."""
+        other = make_repo(self.tmp, "other")
         git(self.main, "branch", "feat/existing")
         os.makedirs(os.path.join(self.main, "src"))
+        write(self.main, "README.md", "x\n")
+        git(self.main, "add", "README.md")
+        git(self.main, "commit", "-q", "-m", "readme")
         for command in (
+            # A new branch, or an existing one, then the commit.
             "git switch -c feat/y && git commit -m 'msg'",
             "git switch -c feat/y && git add . && git commit -m 'msg' 2>&1 | tail -3",
             "git checkout -b feat/y && git add . && git commit -m 'msg'",
@@ -670,17 +677,13 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             "cd src 2>/dev/null; git switch -c feat/y && git commit -m 'msg'",
             "# Branch, then commit\ngit switch -c feat/y && git commit -m 'msg'",
             "GIT_AUTHOR_NAME=x git switch -c feat/y && git commit -m 'msg'",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowedBothWays(command, cwd=self.main)
-
-    def test_commit_on_the_default_branch_is_still_denied_around_a_switch(self):
-        other = make_repo(self.tmp, "other")
-        git(self.main, "branch", "feat/existing")
-        write(self.main, "README.md", "x\n")
-        git(self.main, "add", "README.md")
-        git(self.main, "commit", "-q", "-m", "readme")
-        for command in (
+            # Away and back, with the way back hidden behind a redirection or `--`.
+            "git switch -c feat/y && git checkout main 2>/dev/null && git commit -m 'msg'",
+            "git switch -c feat/y && git switch main >/dev/null 2>&1 && git commit -m 'msg'",
+            "git switch -c feat/y && git checkout main -- && git commit -m 'msg'",
+            # Into a checkout on another branch, then onto its default branch.
+            f"cd {self.feature} && git switch main && git commit -m 'msg'",
+            f"cd {self.feature} && git checkout main && git add -A && git commit -m 'msg'",
             # The commit comes first.
             "git commit -m 'msg' && git switch -c feat/y",
             # Another repository's branch changed, not this one's.
@@ -750,6 +753,23 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             f"if true; then cd {self.feature}; fi; git commit -m 'msg'",
             f"cd {self.feature} || true; git commit -m 'msg'",
             f"cd {self.feature}/missing; git commit -m 'msg'",
+            # The shell does not expand a quoted tilde, so the cd fails.
+            'cd "~/elsewhere"; git commit -m msg',
+            'cd "~/elsewhere"\ngit commit -m msg',
+            # Two comments with apostrophes hide the second cd from a quote-aware split.
+            f"cd {self.feature}\ntrue # don't\ncd {self.main} # it's\ngit commit -m msg",
+            # Only the one absolute cd at the head of a line is followed: not a
+            # relative one, a quoted one, a later one, or one after a comment line.
+            f"cd ../{os.path.basename(self.feature)} && git commit -m 'msg'",
+            f'cd "{self.feature}" && git commit -m msg',
+            f"test -d . && cd {self.feature} && git add . && git commit -m 'msg'",
+            f"ls; cd {self.feature}; git status | head; git commit -m 'msg'",
+            f"# Commit in the feature checkout\ncd {self.feature}\ngit commit -m 'msg'",
+            f"cd {self.feature} 2>/dev/null && git commit -m 'msg'",
+            # A word that moves the directory or the branch, anywhere in the text.
+            f"cd {self.feature} && git commit -m 'Fix the checkout flow'",
+            f"cd {self.feature} && git commit -m 'msg' && popd",
+            f"cd {self.feature} && chdir {self.main} && git commit -m 'msg'",
             # The cd runs only if the command before it succeeds; the commit runs anyway.
             f"test -f flag && cd {self.feature}; git commit -m 'msg'",
             f"test -f flag && cd {self.feature} && ls\ngit commit -m 'msg'",
@@ -778,13 +798,13 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             with self.subTest(command=command):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
-        # A conditional cd is followed while the line hangs on it with `&&`.
+        # The one cd the hook follows: absolute, first on the line.
         for command in (
-            f"test -d . && cd {self.feature} && git add . && git commit -m 'msg'",
-            f"git fetch && git switch -c feat/y &&\n  git commit -m 'msg'",
-            f"ls; cd {self.feature}; git status | head; git commit -m 'msg'",
-            f"# Commit in the feature checkout\ncd {self.feature}\ngit commit -m 'msg'",
-            f"cd {self.feature} && git diff --quiet || git commit -m 'msg'",
+            f"cd {self.feature} && git add . && git commit -m 'msg'",
+            f"cd {self.feature}\ngit add .\ngit commit -m 'msg'",
+            f"cd {self.feature}; git status | head; git commit -m 'msg'",
+            f"cd {self.feature} && git commit -m 'Fix the widget' 2>&1 | tail -3",
+            f"  cd {self.feature} && git diff --quiet || git commit -m 'msg'",
         ):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command, cwd=self.main)
@@ -973,7 +993,8 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             "rm -r -f ./node_modules/ build",
             "rm -rf node_modules 2>/dev/null",
             "rm -rf build > /dev/null 2>&1; npm ci",
-            "cd web && rm -rf node_modules && npm ci",
+            f"cd {self.feature}/web && rm -rf node_modules && npm ci",
+            f"cd {self.feature}/web\nrm -rf node_modules; npm ci | tail -3",
             "rm -rf web/node_modules",
             f"rm -rf {self.feature}/node_modules",
             f"rm -rf {self.feature}/web/../build",
@@ -1029,8 +1050,21 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             f"cd {self.feature} && npm run dev &\nrm -rf node_modules",
             f"# cd {self.feature}\nrm -rf node_modules",
             "cd link && cd .. && rm -rf node_modules",
+            # The shell does not expand a quoted tilde, so this cd fails.
+            'cd "~/app"; rm -rf node_modules',
+            'cd "~/app"\nrm -rf node_modules',
+            # Two comments with apostrophes hide the second cd from a quote-aware split.
+            f"cd {self.feature}\ntrue # don't\ncd {self.loose} # it's\nrm -rf node_modules",
+            f"cd {self.feature} && cd {self.loose} && rm -rf node_modules",
         )
         here = (
+            # Only the one absolute cd at the head of a line is followed.
+            "cd web && rm -rf node_modules",
+            f"ls && cd {self.feature}/web && rm -rf node_modules",
+            f'cd "{self.feature}/web" && rm -rf node_modules',
+            # A line that changes branch is not followed either.
+            "git checkout main && rm -rf node_modules",
+            "git switch -c feat/y; rm -rf build",
             f"if true; then cd {self.loose}; rm -rf node_modules; fi",
             f"{{ cd {self.loose} && rm -rf node_modules; }}",
             f"builtin cd {self.loose} && rm -rf node_modules",
@@ -1054,6 +1088,13 @@ class RegenerableDeleteTest(GitSafetyTestCase):
         git(self.feature, "add", "-f", "build/out/keep.txt")
         self.assertDenied("rm -rf build", mentions="rm -rf")
         self.assertAsked("rm -rf build", mentions="rm -rf")
+        # However the ignore rule is written, and wherever in it the file sits.
+        write(self.feature, ".gitignore", "node_modules\n")
+        self.assertAllowed("rm -rf node_modules")
+        write(self.feature, "node_modules/pkg/patched.js", "x\n")
+        git(self.feature, "add", "-f", "node_modules/pkg/patched.js")
+        self.assertDenied("rm -rf node_modules", mentions="rm -rf")
+        self.assertAsked("rm -rf web/../node_modules", mentions="rm -rf")
 
 
 class AskModeTest(GitSafetyTestCase):

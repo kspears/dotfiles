@@ -5,9 +5,7 @@ Reads a PreToolUse JSON envelope on stdin. Denies (with a short reason) commands
 that violate four rules:
 
   1. Commit on main/master       — create a branch first (opt-out per repo). The
-                                   first commit of a repository is allowed, and so
-                                   is a commit after the same command line created
-                                   or switched to another branch in that repository.
+                                   first commit of a repository is allowed.
   2. Force push                  — --force / -f / --force-with-lease and their
                                    abbreviations, --mirror, +refspec, send-pack,
                                    config that makes a push force (a '+' push
@@ -27,12 +25,14 @@ the flag every rule denies.
 allowed without asking (see only_regenerable). Anything in a scratchpad is deleted
 with `sweep-scratch.py --clear`, which checks the path itself.
 
-What rule 1 and that allowance let through depends on the directory and branch a
-command runs in. The hook reads those off a plain command line (`cd x && git
-switch -c y && git commit`). On one it can't follow (a subshell, `if`, a loop, a
-here-document, `&`, `cd -`, `cd "$DIR"`: see followable) it lets nothing more through
-than it did before it followed any: the commit is judged from the directory the
-line starts in and by the branch checked out now, and `rm -rf` is never allowed.
+What rule 1 and that allowance let through depends on the directory a command
+runs in. The hook does not emulate a shell: it knows that directory only for a
+plain command line that changes neither directory nor branch, or that begins with
+its one `cd /absolute/path` (see followable). On any other line (a second `cd`, a
+relative one, `git switch`, a subshell, `if`, a loop, a here-document, `&`) it lets
+nothing more through than it did before it followed any: the commit is judged from
+the directory the line starts in, and `rm -rf` is never allowed. A commit is
+always judged by the branch checked out when the hook runs.
 
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
 global options (`git -C /path commit`) don't slip past. A here-document that only
@@ -60,17 +60,15 @@ GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
 ASK_MODE = "--ask" in sys.argv[1:]
 ASKS = []  # their reasons, collected while every check runs
 # Shell state while walking one command line: the working directory (from the
-# envelope, then each `cd`), variables set with `export`, aliases set with
-# `git config`, and the repositories whose branch it has changed.
+# envelope, then each `cd`), variables set with `export`, and aliases set with
+# `git config`. Push config is read with these.
 CWD = "."
 SHELL_ENV = {}
 NEW_ALIASES = {}
-BRANCHED = set()
-# True when followable() says CWD and BRANCHED can be relied on to let a command
-# through. When it is False they let nothing through: a commit is judged from where
-# the command line starts and by the branch checked out now, and no `rm -rf` is
-# allowed, as before the hook followed either.
-FOLLOWED = False
+# The directory every command of the line runs in, when followable() can tell, or
+# None. Only then is a commit judged anywhere but where the line starts, and only
+# then is any recursive delete let through.
+RUNS_IN = None
 DEFAULT_BRANCHES = ("main", "master")
 
 # Directories a build or an install recreates. `rm -rf` of one is allowed when its
@@ -85,6 +83,12 @@ NOT_LITERAL = re.compile(r"[*?\[\]{}$`~\\]")
 REDIRECTION = re.compile(r"\d*(?:>>?|<)&?(.*)", re.S)
 # dd targets under /dev that are not disks.
 NOT_A_DISK = re.compile(r"of=/dev/(?:null|zero|stdout|stderr|tty|fd/\d+)")
+# A word that moves the shell's directory or git's branch, wherever it stands in
+# the text of a command line.
+STATE_WORD = re.compile(r"(?<![\w/.-])(?:cd|chdir|pushd|popd|switch|checkout)(?![\w/.=-])")
+# The one `cd` the hook follows: first on the line, to an absolute path of plain
+# characters (no quote, `~`, variable, glob or space), then `&&`, `;` or a newline.
+HEAD_CD = re.compile(r"\s*cd[ \t]+(/[\w/.@+-]*)[ \t]*(?:&&|;|\n)")
 # What may join two commands of a line the hook follows. Anything else (`&`, which
 # puts the `&&` list before it in a subshell, `(`, `)`, a backtick) ends the following.
 JOINTS = re.compile(r"(?:&&|\|\||[;|\n])*")
@@ -262,13 +266,12 @@ def start_dir(envelope) -> str:
 
 
 def resolve_repo(repo_c, start: str) -> str:
-    """The directory a git command runs in: its -C, read from where the command line
-    has `cd`-ed to. Where the hook can't follow the line, and where that directory
-    is not there (the `cd` fails, or `mkdir x && cd x` has yet to run), it is read
-    from `start`, as it was before the hook followed `cd`. A -C the hook can't read
-    or that isn't there, and a missing `start`, are returned as they are: the hook's
-    own git call fails there and the commit is allowed, as it always has been."""
-    path = CWD if FOLLOWED and os.path.isdir(CWD) else start
+    """The directory a git command runs in: its -C, read from the directory the line
+    runs in when followable() can tell, and otherwise from `start`, as it was before
+    the hook followed any `cd`. A -C the hook can't read or that isn't there, and a
+    missing `start`, are returned as they are: the hook's own git call fails there
+    and the commit is allowed, as it always has been."""
+    path = RUNS_IN or start
     return os.path.join(path, os.path.expanduser(repo_c)) if repo_c else path
 
 
@@ -381,39 +384,8 @@ def repo_root(repo: str) -> str:
     return run_git(repo, "rev-parse", "--show-toplevel") or os.path.realpath(repo)
 
 
-def track_branch_switch(sub: str, args, repo: str):
-    """Note the repository whose branch a `git switch` or `git checkout` changes, so a
-    commit later on the same command line is judged by the branch it will land on,
-    not the one checked out now. followable() has made sure that commit hangs on the
-    switch with `&&`, so it does not run when git refuses the switch. What is left
-    to tell is a switch from a command that succeeds without one: a new branch
-    (-c, -b) and a branch named to `switch` count; `checkout` takes paths and patch
-    options too, so there only one existing local branch, named alone, counts.
-    Going back to a default branch forgets the repository."""
-    if not FOLLOWED or sub not in ("switch", "checkout") or "--" in args:
-        return
-    created, positional = None, []
-    it = iter(args)
-    for arg in it:
-        if arg in ("-c", "-C", "--create", "--force-create", "-b", "-B", "--orphan"):
-            created = next(it, None)
-        elif not arg.startswith("-"):
-            positional.append(arg)
-    name = created or (positional[0] if len(positional) == 1 else None)
-    if not name or "$" in name or "`" in name:
-        return
-    root = repo_root(repo)
-    if name in DEFAULT_BRANCHES:
-        BRANCHED.discard(root)
-    elif created or sub == "switch" or (list(args) == [name] and run_git(
-            repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None):
-        BRANCHED.add(root)
-
-
 def check_commit_on_main(repo: str):
     root = repo_root(repo)
-    if root in BRANCHED:
-        return
     sentinel = os.path.join(".claude", "allow-main-commits")
     if any(os.path.exists(os.path.join(d, sentinel)) for d in (repo, root)):
         return
@@ -470,96 +442,47 @@ def check_force_push(flags, push_args):
             return gate(f"the '+' refspec {arg!r} makes this a force-push of that ref.")
 
 
-def readable_directory(arg: str) -> bool:
-    """True if arg is a directory name the hook can read off the command line: not an
-    option, `-`, a stack entry (`+1`), a variable, a substitution or a glob."""
-    rest = arg[2:] if arg.startswith("~/") else arg
-    return arg == "~" or not (arg.startswith(("-", "+")) or NOT_LITERAL.search(rest))
+def followable(cmd: str, start: str):
+    """The directory every command of cmd runs in, or None if the hook can't tell.
 
+    The hook does not emulate a shell. It tells in two cases only:
 
-def in_sequence(argv) -> bool:
-    """True if argv runs after the command before it and before the one after it, in
-    the same shell: joined by `&&`, `;` or a newline, not by a pipe, `||` or `&`."""
-    return all(joint.replace("\n", "").replace(";", "") in ("", "&&")
-               for joint in (argv.before, argv.after))
+      - nothing on the line moves the directory or the branch: no STATE_WORD
+        anywhere in its text, quoted or not. Every command runs in `start`;
+      - the line begins with the one `cd` it follows (HEAD_CD: an absolute path of
+        plain characters, to a directory that is there, joined to the rest by `&&`,
+        `;` or a newline) and holds no other STATE_WORD. Every later command runs
+        in that directory.
 
+    Either way the line has to be a plain run of commands: joined by `&&`, `;`,
+    newlines, pipes and `||` only (JOINTS), with no here-document, whose body may be
+    another shell's commands, no `if`, loop, `{ }` or function (BLOCK_WORDS), and no
+    git command that names another repository (OTHER_REPOSITORY).
 
-def state_steps(argvs) -> list:
-    """What the commands among argvs do to the directory and the branch, as
-    track_shell_state() and track_branch_switch() will read them."""
-    steps = []
-    for argv in argvs:
-        sub, _, sub_args, _ = parse_git(argv)
-        if command_name(argv[0]) in ("cd", "pushd"):
-            steps.append(("cd", *argv[1:2]))
-        elif sub in ("switch", "checkout"):
-            steps.append((sub, *(a for a in sub_args if not REDIRECTION.fullmatch(a))))
-    return steps
-
-
-def followable(cmd: str, start: str) -> bool:
-    """True if the directory and branch each command of cmd runs in can be read off
-    it, starting in `start`. That takes a plain run of commands:
-
-      - joined by `&&`, `;`, newlines, pipes and `||` only (JOINTS), with no
-        here-document, whose body may be another shell's commands, and no `if`,
-        loop, `{ }` or function (BLOCK_WORDS);
-      - where each `cd` or `pushd` is the command word, names one directory that
-        the hook can read (not `-`, `"$DIR"` or a glob) and that is there, and is a
-        step of its own, not behind `||` or in a pipeline. `popd` never is;
-      - where each `git switch` or `git checkout` is the command word too (not after
-        `ssh`, `echo` or `time`) and does not go back with `-` or `@{-1}`;
-      - where no git command names another repository (OTHER_REPOSITORY);
-      - where, after a branch switch, or after a `cd` that runs only if the command
-        before it succeeds (`a && cd x`), the rest of the line hangs on it with `&&`
-        or a pipe: past a `;` the next command runs even when that step did not;
-      - where no `cd` or switch stands on a line after a `#`, which the hook does not
-        tell from a comment;
-      - and where the plain split finds the same steps as this quote-aware one. The
-        plain split is the one that follows them, and it also sees a `cd` inside
-        quoted text.
+    A line with `git switch` or `git checkout` on it is never followed: the hook
+    does not guess which branch a later commit lands on.
     """
+    words = STATE_WORD.findall(cmd)
+    head = HEAD_CD.match(cmd)
+    if words and (words != ["cd"] or not head):
+        return None
+    directory = os.path.normpath(head.group(1)) if words else start
+    if words and not os.path.isdir(directory):
+        return None
     try:
         argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
     except ValueError:
-        return False
-    cwd, chained, commented = start, False, False
+        return None
     for argv in argvs:
         if argv.heredoc or argv[0] in BLOCK_WORDS:
-            return False
+            return None
         if not (JOINTS.fullmatch(argv.before) and JOINTS.fullmatch(argv.after)):
-            return False
-        if chained and argv.before.replace("\n", "") not in ("&&", "|"):
-            return False
+            return None
         if any(OTHER_REPOSITORY.match(word) for word in argv):
-            return False
-        commented = ((commented and "\n" not in argv.before)
-                     or any(word.startswith("#") for word in argv))
-        name = command_name(argv[0])
-        sub, _, sub_args, _ = parse_git(argv)
-        if name in ("cd", "pushd", "popd"):
-            if name == "popd" or len(argv) > 2 or (name == "pushd" and len(argv) < 2):
-                return False
-            target = argv[1] if len(argv) > 1 else "~"
-            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
-            if not (readable_directory(target) and os.path.isdir(cwd)):
-                return False
-            chains = "&&" in argv.before
-        elif any(command_name(a) in ("cd", "pushd", "popd") for a in argv[1:]):
-            return False  # `builtin cd x`, `FOO=1 cd x`: a `cd` the hook does not follow
-        elif sub in ("switch", "checkout"):
-            if not is_git(argv[command_index(argv)]):
-                return False
-            if any(a == "-" or "@{" in a for a in sub_args):
-                return False  # the branch before, which the hook can't name
-            chains = True
-        else:
-            continue
-        if commented or not in_sequence(argv):
-            return False
-        chained = chained or chains
-    plain = [tokens for tokens in map(tokenize, split_segments(cmd)) if tokens]
-    return state_steps(argvs) == state_steps(plain)
+            return None
+    if words and (not argvs or list(argvs[0]) != ["cd", head.group(1)]):
+        return None
+    return directory
 
 
 def reset_shell_state(cwd: str, aliases: bool = True):
@@ -568,7 +491,6 @@ def reset_shell_state(cwd: str, aliases: bool = True):
     global CWD
     CWD = cwd
     SHELL_ENV.clear()
-    BRANCHED.clear()
     if aliases:
         NEW_ALIASES.clear()
 
@@ -582,8 +504,7 @@ def track_shell_state(argv):
     name = command_name(argv[0])
     if name in ("cd", "pushd"):
         target = argv[1] if len(argv) > 1 else "~"
-        # normpath: `cd link && cd ..` goes back by name, as the shell does.
-        CWD = os.path.normpath(os.path.join(CWD, os.path.expanduser(target)))
+        CWD = os.path.join(CWD, os.path.expanduser(target))
     elif name == "export":
         for arg in argv[1:]:
             m = ASSIGNMENT.fullmatch(arg)
@@ -919,9 +840,12 @@ def rm_targets(args):
 
 @functools.lru_cache(maxsize=None)
 def is_ignored(real: str) -> bool:
-    """True if the repository around the real path ignores it. Cached: both passes over
-    the command line ask."""
-    return run_git(os.path.dirname(real), "check-ignore", "-q", "--", real) is not None
+    """True if the repository around the real path ignores it and tracks nothing in
+    it: a file added with `git add -f` may hold edits no build brings back. Cached:
+    both passes over the command line ask."""
+    parent = os.path.dirname(real)
+    return (run_git(parent, "check-ignore", "-q", "--", real) is not None
+            and run_git(parent, "ls-files", "--", real) == "")
 
 
 def only_regenerable(targets) -> bool:
@@ -934,7 +858,7 @@ def only_regenerable(targets) -> bool:
     for target in targets:
         if NOT_LITERAL.search(target):
             return False
-        path = os.path.join(CWD, target).rstrip("/")
+        path = os.path.join(RUNS_IN, target).rstrip("/")
         if os.path.islink(path) or not os.path.isdir(path):
             return False
         real = os.path.realpath(path)
@@ -957,7 +881,7 @@ def check_destructive(tokens, local=False):
         flags = [x for x in toks[i + 1:] if x.startswith("-")]
         if not (has_recursive(flags) and has_force(flags)):
             continue
-        if (local and FOLLOWED and i == command_index(toks)
+        if (local and RUNS_IN and i == command_index(toks)
                 and only_regenerable(rm_targets(toks[i + 1:]))):
             continue
         gate("`rm -rf`-style recursive force delete: nothing brings the files back. "
@@ -1021,9 +945,9 @@ def main() -> None:
 
 def judge(envelope, cmd: str) -> None:
     """Run every check on cmd. A deny exits at once; asks collect in ASKS."""
-    global FOLLOWED
+    global RUNS_IN
     start = start_dir(envelope)
-    FOLLOWED = followable(cmd, start)
+    RUNS_IN = followable(cmd, start)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
     # segments the plain split below can't parse. The plain split stays too, so
@@ -1073,7 +997,7 @@ def judge(envelope, cmd: str) -> None:
         check_sql_drop(segment, tokens)
         check_push_routes(tokens)
 
-        sub, repo_c, sub_args, _ = parse_git(tokens)
+        sub, repo_c, _, _ = parse_git(tokens)
         if sub is None:
             continue
         repo = resolve_repo(repo_c, start)
@@ -1086,8 +1010,6 @@ def judge(envelope, cmd: str) -> None:
             check_staged_secrets(repo, amend_all)
         elif sub == "add":
             check_add_secrets(tokens, repo)
-        else:
-            track_branch_switch(sub, sub_args, repo)
 
 
 if __name__ == "__main__":
