@@ -8,6 +8,7 @@ keys survive the merge, that env sets the default subagent model and keeps its
 other keys, and that every command the settings point at exists in
 the rendered destination next to the script. A home profile must set the auto-mode
 keys with the built-in rules kept; a work profile must set neither and keep its own.
+git-safety.py must run with --ask at home and without it at work.
 
 Usage: check_modify_settings.py <rendered-modify-script> <rendered-destination> <profile>
 """
@@ -73,6 +74,20 @@ def covers(rule: str, cmd: str) -> bool:
     regex = ".*".join(re.escape(part) for part in pattern.split("*"))
     bare = pattern.endswith(" *") and cmd == pattern[:-2]
     return bare or re.fullmatch(regex, cmd) is not None
+
+
+def check_git_safety(profile: str, settings: dict) -> None:
+    """git-safety.py asks at home and denies at work, and runs on Bash exactly once."""
+    found = [c for c in commands(settings) if c.split()[0].endswith("/git-safety.py")]
+    flags = [c.split()[1:] for c in found]
+    expected = [[]] if profile == "work" else [["--ask"]]
+    if flags != expected:
+        sys.exit(f"the {profile} profile should run git-safety.py once with {expected[0]}: {found!r}")
+    bash = [g for g in settings["hooks"]["PreToolUse"] if g.get("matcher") == "Bash"]
+    if [h["command"] for g in bash for h in g["hooks"]].count(found[0]) != 1:
+        sys.exit("git-safety.py should be a PreToolUse hook on Bash")
+    if profile != "work" and any("rm -rf" in e for e in settings["autoMode"]["soft_deny"]):
+        sys.exit("autoMode.soft_deny should leave `rm -rf` to git-safety.py, which asks")
 
 
 def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:
@@ -141,6 +156,7 @@ def main() -> None:
         sys.exit("permissions.deny should name .env variants, not deny .env.* and its templates")
 
     check_auto_mode(profile, run(script, ""), merged)
+    check_git_safety(profile, merged)
 
     for cmd in commands(merged):
         exe = cmd.split()[0]

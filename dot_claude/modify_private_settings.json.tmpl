@@ -44,9 +44,14 @@ def agent_status(state):
 # hygiene check are home-only: the plan marker workflow is gated to non-work in
 # CLAUDE.md. sweep-scratch.py deletes idle scratchpads on SessionStart; on the other
 # two events it only marks this session's scratchpad as in use.
+#
+# git-safety.py denies what it catches. At home --ask makes it ask the user about
+# what they may approve (a force-push, `git reset --hard`, `rm -rf`); committing to a
+# default branch, staging a secret, mkfs and dd to a device are denied everywhere.
+git_safety = command("git-safety.py{{ if ne .machine "work" }} --ask{{ end }}")
 hooks = {
     "PreToolUse": [
-        {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), command("git-safety.py")]},
+        {"matcher": "Bash", "hooks": [command("block-secret-dumps.py"), git_safety]},
         {"matcher": "Read|Grep", "hooks": [command("block-secret-dumps.py")]},
         {"matcher": "Write|Edit|MultiEdit|NotebookEdit",
          "hooks": [command("redact-secrets.py")]},
@@ -275,10 +280,11 @@ managed["autoMode"] = {
         "resources with no cap; releases to users (TestFlight, App Store, packages, images, "
         "tags); and " + GATES + ". These need the user's explicit request.",
     ],
+    # No `rm -rf` entry: git-safety.py asks the user about one, and lets only an
+    # ignored build directory through to the built-in rules.
     "soft_deny": [
         "$defaults",
         "Bash(ansible-vault decrypt:*) — avoid routine decryption without review",
-        "Bash(rm -rf:*) — recursive force delete needs the user's approval",
     ],
 }
 {{ end -}}
