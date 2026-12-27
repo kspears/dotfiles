@@ -4,7 +4,10 @@
 Reads a PreToolUse JSON envelope on stdin. Denies (with a short reason) commands
 that violate four rules:
 
-  1. Commit on main/master       — create a branch first (opt-out per repo).
+  1. Commit on main/master       — create a branch first (opt-out per repo). The
+                                   first commit of a repository is allowed, and so
+                                   is a commit after the same command line created
+                                   or switched to another branch in that repository.
   2. Force push                  — --force / -f / --force-with-lease and their
                                    abbreviations, --mirror, +refspec, send-pack,
                                    config that makes a push force (a '+' push
@@ -15,9 +18,19 @@ that violate four rules:
                                    truncate, mkfs, dd of=/dev/*, DROP TABLE/DATABASE.
   4. Staging/committing secrets  — .env, *.pem, id_rsa, vault files, etc.
 
+With --ask, rule 2 and rule 3 apart from mkfs and dd ask the user instead of
+denying. Every check still runs on the whole command line first: if any rule
+denies, the answer is that deny, and otherwise one ask lists every reason. Without
+the flag every rule denies.
+
+`rm -rf` of a build or dependency directory that its repository ignores is
+allowed without asking (see only_regenerable). Anything in a scratchpad is deleted
+with `sweep-scratch.py --clear`, which checks the path itself.
+
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
-global options (`git -C /path commit`) don't slip past. Fails OPEN on malformed
-input or git errors — a spurious block is worse than a missed edge case.
+global options (`git -C /path commit`) don't slip past. A here-document that only
+writes a file is not read as commands (see strip_file_heredocs). Fails OPEN on
+malformed input or git errors — a spurious block is worse than a missed edge case.
 """
 import fnmatch
 import functools
@@ -29,17 +42,37 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    allow, bash_command, command_argvs, command_name, quoted_substitutions, read_payload,
+    RESERVED, WRAPPERS, allow, bash_command, command_argvs, command_name, lead_index,
+    quoted_substitutions, read_payload, strip_file_heredocs,
 )
+from _hookio import ask as _ask  # noqa: E402
 from _hookio import deny as _deny  # noqa: E402
 
 GIT_TIMEOUT = 5  # seconds — a hung git must not stall every Bash call
+# Set by --ask: rules the user may approve ask instead of denying.
+ASK_MODE = "--ask" in sys.argv[1:]
+ASKS = []  # their reasons, collected while every check runs
 # Shell state while walking one command line: the working directory (from the
-# envelope, then each `cd`), variables set with `export`, and aliases set with
-# `git config`.
+# envelope, then each `cd`), variables set with `export`, aliases set with
+# `git config`, and the repositories whose branch it has changed.
 CWD = "."
 SHELL_ENV = {}
 NEW_ALIASES = {}
+BRANCHED = set()
+DEFAULT_BRANCHES = ("main", "master")
+
+# Directories a build or an install recreates. `rm -rf` of one is allowed when its
+# repository ignores it; the name alone is not enough, and neither is being ignored
+# (.env files and local state are ignored too).
+REGENERABLE = {"node_modules", "dist", "build", ".build", "target", "DerivedData",
+               "__pycache__", ".venv"}
+# A path the shell rewrites before rm sees it: a glob, a brace list, a variable, a
+# substitution, `~`, or an escape.
+NOT_LITERAL = re.compile(r"[*?\[\]{}$`~\\]")
+# `2>/dev/null`, `>out`, `2>&1`, and a bare `>` or `2>>` whose file is the next word.
+REDIRECTION = re.compile(r"\d*(?:>>?|<)&?(.*)", re.S)
+# dd targets under /dev that are not disks.
+NOT_A_DISK = re.compile(r"of=/dev/(?:null|zero|stdout|stderr|tty|fd/\d+)")
 
 # The only variables the hook's own git calls take from the command it is judging:
 # those that decide which config git reads. Any other could make git run something
@@ -136,8 +169,19 @@ PUSH_VALUE_OPTS = {"-o", "--push-option", "--receive-pack", "--exec"}
 
 
 def deny(reason: str) -> None:
-    """Emit the PreToolUse deny envelope and exit — every rule below calls this."""
+    """Emit the PreToolUse deny envelope and exit: the rules nobody approves in chat."""
     _deny(reason, "blocked by git-safety hook: ")
+
+
+def gate(what: str) -> None:
+    """A rule the user may approve. Without --ask it denies and exits like deny().
+    With --ask it notes the reason and returns, so the checks after it still run
+    and a deny among them is not hidden behind the ask."""
+    if not ASK_MODE:
+        deny(what + " Disabled without explicit approval: if intentional, run it "
+             "yourself in a terminal.")
+    if what not in ASKS:
+        ASKS.append(what)
 
 
 def split_segments(command: str):
@@ -187,13 +231,30 @@ def parse_git(tokens):
     return None, None, [], []
 
 
-def resolve_repo(repo_c, envelope) -> str:
-    if repo_c:
-        return repo_c
+def start_dir(envelope) -> str:
+    """Where the command line starts running."""
     cwd = envelope.get("cwd")
     if isinstance(cwd, str) and cwd:
         return cwd
     return os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+
+
+def resolve_repo(repo_c, start: str) -> str:
+    """The directory a git command runs in: its -C, read from where the command line
+    has `cd`-ed to. A `cd` the hook can't read (`cd "$DIR"`) falls back to `start`.
+    A directory the command line `cd`-ed into that doesn't exist yet (`mkdir x &&
+    cd x`) falls back to its nearest existing parent, whose repository git would
+    find. A -C the hook can't read or that isn't there, and a missing `start`, are
+    returned as they are: the hook's own git call fails there and the commit is
+    allowed, as it always has been."""
+    path = start if "$" in CWD or "`" in CWD else CWD
+    if repo_c:
+        return os.path.join(path, os.path.expanduser(repo_c))
+    if not os.path.isdir(start):
+        return path
+    while not os.path.isdir(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
 
 
 def run_git(repo: str, *args, env=None):
@@ -299,24 +360,62 @@ def has_force(flags) -> bool:
 
 
 # --- checks ----------------------------------------------------------------
+def repo_root(repo: str) -> str:
+    """One name per working tree, wherever inside it a command runs."""
+    return run_git(repo, "rev-parse", "--show-toplevel") or os.path.realpath(repo)
+
+
+def track_branch_switch(sub: str, args, repo: str):
+    """Note the repository whose branch a `git switch` or `git checkout` changes, so a
+    commit later on the same command line is judged by the branch it will land on,
+    not the one checked out now. Only a branch the hook can read counts: created
+    with -c/-b, named to `switch`, or an existing local branch named to `checkout`
+    (which also takes paths). Going back to a default branch forgets the repository."""
+    if sub not in ("switch", "checkout") or "--" in args:
+        return
+    created, positional = None, []
+    it = iter(args)
+    for arg in it:
+        if arg in ("-c", "-C", "--create", "--force-create", "-b", "-B", "--orphan"):
+            created = next(it, None)
+        elif not arg.startswith("-"):
+            positional.append(arg)
+    name = created or (positional[0] if positional else None)
+    if not name or "$" in name or "`" in name:
+        return
+    root = repo_root(repo)
+    if name in DEFAULT_BRANCHES:
+        BRANCHED.discard(root)
+    elif created or sub == "switch" or run_git(
+            repo, "rev-parse", "--verify", "-q", "refs/heads/" + name) is not None:
+        BRANCHED.add(root)
+
+
 def check_commit_on_main(repo: str):
-    sentinel = os.path.join(repo, ".claude", "allow-main-commits")
-    if os.path.exists(sentinel):
+    root = repo_root(repo)
+    if root in BRANCHED:
+        return
+    sentinel = os.path.join(".claude", "allow-main-commits")
+    if any(os.path.exists(os.path.join(d, sentinel)) for d in (repo, root)):
         return
     branch = run_git(repo, "symbolic-ref", "--short", "HEAD")
-    if branch in ("main", "master"):
-        deny(
-            f"this would commit directly to '{branch}'. Create a feature branch first "
-            f"(git switch -c fix/... or feat/...) and commit there. To exempt this repo, "
-            f"create {os.path.join('.claude', 'allow-main-commits')}."
-        )
+    if branch not in DEFAULT_BRANCHES:
+        return
+    if run_git(repo, "rev-parse", "--verify", "-q", "HEAD") is None:
+        return  # no commit yet: a new repository's first commit goes on its default branch
+    deny(
+        f"this would commit directly to '{branch}'. Create a feature branch first "
+        f"(git switch -c fix/... or feat/...) and commit there. To exempt this repo, "
+        f"create {sentinel}."
+    )
 
 
 def check_staged_secrets(repo: str, amend_all: bool):
-    names = run_git(repo, "diff", "--cached", "--name-only")
+    # --diff-filter=d: a deletion takes a secret-shaped file out of the commit.
+    names = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=d")
     paths = names.splitlines() if names else []
     if amend_all:
-        unstaged = run_git(repo, "diff", "--name-only")
+        unstaged = run_git(repo, "diff", "--name-only", "--diff-filter=d")
         if unstaged:
             paths += unstaged.splitlines()
     hits = secret_paths(paths, repo)
@@ -329,38 +428,27 @@ def check_staged_secrets(repo: str, amend_all: bool):
 
 
 def check_force_push(flags, push_args):
+    """One reason per push is enough: return at the first."""
     for f in flags:
         if f in ("--force", "--force-with-lease") or f.startswith("--force-with-lease="):
-            deny(
-                "force-push is disabled without explicit approval (including "
-                "--force-with-lease). If this is intentional, run it yourself in a terminal."
-            )
+            return gate(f"{f.partition('=')[0]} makes this a force-push, which can "
+                        "overwrite commits on the remote.")
         if "f" in short_letters(f):
-            deny(
-                "force-push (-f) is disabled without explicit approval. If intentional, "
-                "run it yourself in a terminal."
-            )
+            return gate("-f makes this a force-push, which can overwrite commits on "
+                        "the remote.")
     for arg in push_args:
         name, _ = long_opt(arg)
         if len(name) >= 3 and (abbreviates(name, "force")
                                or abbreviates(name, "force-with-lease")):
-            deny(
-                f"force-push via {arg!r} (an abbreviation of --force or "
-                "--force-with-lease) is disabled without explicit approval. If "
-                "intentional, run it yourself in a terminal."
-            )
+            return gate(f"{arg!r} (an abbreviation of --force or --force-with-lease) "
+                        "makes this a force-push, which can overwrite commits on the "
+                        "remote.")
         if abbreviates(name, "mirror"):
-            deny(
-                f"{arg!r} is a mirror push: it force-pushes every ref and deletes remote "
-                "refs missing locally. Disabled without explicit approval; if "
-                "intentional, run it yourself in a terminal."
-            )
+            return gate(f"{arg!r} is a mirror push: it force-pushes every ref and "
+                        "deletes remote refs missing locally.")
         # A leading '+' on a refspec (git push origin +main) force-updates that ref.
         if arg.startswith("+"):
-            deny(
-                f"force-push via the '+' refspec {arg!r} is disabled without explicit "
-                "approval. If intentional, run it yourself in a terminal."
-            )
+            return gate(f"the '+' refspec {arg!r} makes this a force-push of that ref.")
 
 
 def reset_shell_state(cwd: str, aliases: bool = True):
@@ -369,6 +457,7 @@ def reset_shell_state(cwd: str, aliases: bool = True):
     global CWD
     CWD = cwd
     SHELL_ENV.clear()
+    BRANCHED.clear()
     if aliases:
         NEW_ALIASES.clear()
 
@@ -485,10 +574,9 @@ def check_stored_push_config(scope, push_args):
                 value, refspecs, local_refs(scope) if refspecs else frozenset()):
             continue
         if forces_push(key, value if sep else None):  # a bare `mirror` line is true
-            deny(
-                f"this push would force-push: git config sets {key} = {value!r}. "
-                f"Remove it (git config --unset {key}) or run the push yourself in "
-                "a terminal."
+            return gate(
+                f"this push would force-push: git config sets {key} = {value!r} "
+                f"(`git config --unset {key}` removes it)."
             )
 
 
@@ -541,8 +629,7 @@ def check_config_value(key: str, value, depth):
         effect = ("turns every later `git push` into a force-push" if PUSH_KEY.fullmatch(key)
                   else "makes every later `git push` a mirror push, which force-pushes "
                   "every ref")
-        deny(f"setting {key} {effect}; disabled without explicit approval. If "
-             "intentional, run it yourself in a terminal.")
+        return gate(f"setting {key} {effect}.")
     if ALIAS_KEY.fullmatch(key) and value:
         for argv in alias_argvs(value, ["git"]):
             check_push_routes(argv, depth + 1)
@@ -551,10 +638,10 @@ def check_config_value(key: str, value, depth):
 def check_hidden_config(key: str, keys=FORCING_KEYS):
     """Deny a forcing-capable key whose value the hook cannot see (env vars)."""
     if any(k.fullmatch(key) for k in keys):
-        deny(
+        gate(
             f"{key} is set from an environment variable this hook can't read, so it "
-            "could bring in a force-push refspec, mirror mode, or forcing alias. Pass it "
-            f"with `git -c {key}=<value>` instead, or run it yourself in a terminal."
+            "could bring in a force-push refspec, mirror mode, or forcing alias "
+            f"(`git -c {key}=<value>` passes it where the hook can check it)."
         )
 
 
@@ -608,10 +695,9 @@ def check_remote_add_mirror(args):
     for arg in args:
         name, value = long_opt(arg)
         if abbreviates(name, "mirror") and value != "fetch":
-            deny(
+            return gate(
                 f"`git remote add {arg}` makes every push to that remote a mirror "
-                "push, which force-pushes every ref; disabled without explicit "
-                "approval. Use --mirror=fetch, or run it yourself in a terminal."
+                "push, which force-pushes every ref (--mirror=fetch does not)."
             )
 
 
@@ -636,10 +722,11 @@ def check_push_routes(tokens, depth=0):
         check_alias_call(sub, sub_args, global_opts, scope, depth)
 
 
-def check_argv(argv, depth=0):
+def check_argv(argv, depth=0, local=False):
     """Rules that apply to a command wherever it came from: an alias expansion, or
-    the quote-aware split that also reaches into sh -c, eval and ssh."""
-    check_destructive(argv)
+    the quote-aware split that also reaches into sh -c, eval and ssh. `local` says
+    the command line itself runs it, here, so its paths can be looked at."""
+    check_destructive(argv, local)
     check_sql_drop(" ".join(argv), argv)
     check_push_routes(argv, depth)
 
@@ -674,62 +761,142 @@ def strip_message_args(tokens):
     return out
 
 
-def check_destructive(tokens):
+def command_index(toks) -> int:
+    """Index of the word that is run: past VAR=value prefixes and shell keywords such
+    as `then` and `do` (len(toks) when there is none)."""
+    i = 0
+    while i < len(toks) and toks[i] in RESERVED:
+        i += 1
+    return i + lead_index(toks[i:])
+
+
+def command_words(toks):
+    """The words of toks that name a command being run: the command word, and after a
+    wrapper such as sudo or xargs, or ssh, every later word, since the hook does not
+    parse their options. `grep truncate notes.md` names none."""
+    i = command_index(toks)
+    if i < len(toks) and command_name(toks[i]) in WRAPPERS | {"ssh"}:
+        return toks[i:]
+    return toks[i:i + 1]
+
+
+def rm_targets(args):
+    """The paths in rm's arguments, or None when they can't be told apart from
+    options (after `--`). Redirections left in by the plain split are skipped."""
+    targets, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        redirect = REDIRECTION.fullmatch(arg)
+        if redirect:
+            skip = not redirect.group(1)  # `2>` alone: the file is the next word
+        elif arg == "--":
+            return None
+        elif not arg.startswith("-"):
+            targets.append(arg)
+    return targets
+
+
+def only_regenerable(targets) -> bool:
+    """True if every path is, literally, an existing directory with a REGENERABLE
+    name that git reports as ignored in the repository it is in. The real path is
+    asked about, so a link among its parents can't point the check at another
+    repository, and a link as the target itself is refused."""
+    if not targets:
+        return False
+    for target in targets:
+        if NOT_LITERAL.search(target):
+            return False
+        path = os.path.join(CWD, target).rstrip("/")
+        if os.path.islink(path) or not os.path.isdir(path):
+            return False
+        real = os.path.realpath(path)
+        if os.path.basename(real) not in REGENERABLE:
+            return False
+        if run_git(os.path.dirname(real), "check-ignore", "-q", "--", real) is None:
+            return False
+    return True
+
+
+def check_destructive(tokens, local=False):
+    """`local` is True when the command line runs these tokens itself, in CWD: not
+    through ssh, `sh -c`, a substitution or an alias. Only then can a path in them
+    be looked up on this machine."""
     toks = strip_message_args(tokens)
-    n = len(toks)
 
-    # rm with recursive AND force (path-prefixed / backslash-escaped ok)
+    # rm with recursive AND force (path-prefixed / backslash-escaped ok), as any word:
+    # `sudo rm`, `xargs rm` and `find -exec rm` run it too.
     for i, t in enumerate(toks):
-        base = t.lstrip("\\").rsplit("/", 1)[-1]
-        if base == "rm":
-            flags = [x for x in toks[i + 1:] if x.startswith("-")]
-            if has_recursive(flags) and has_force(flags):
-                deny("`rm -rf`-style recursive force delete is disabled without approval.")
+        if command_name(t) != "rm":
+            continue
+        flags = [x for x in toks[i + 1:] if x.startswith("-")]
+        if not (has_recursive(flags) and has_force(flags)):
+            continue
+        if local and i == command_index(toks) and only_regenerable(rm_targets(toks[i + 1:])):
+            continue
+        gate("`rm -rf`-style recursive force delete: nothing brings the files back. "
+             "(A path inside a Claude Code scratchpad is deleted with "
+             "`~/.claude/hooks/sweep-scratch.py --clear <path>`, which needs no approval.)")
 
-    # dd writing to a block device
-    if any(re.match(r"of=/dev/", t) for t in toks):
+    # dd writing to a device
+    if any(t.startswith("of=/dev/") and not NOT_A_DISK.fullmatch(t) for t in toks):
         deny("`dd` writing to a block device (of=/dev/*) is disabled without approval.")
 
-    # truncate / mkfs as commands
-    for t in toks:
-        base = t.lstrip("\\").rsplit("/", 1)[-1]
-        if base in ("mkfs",) or base.startswith("mkfs."):
+    # truncate / mkfs as the command, not as a word in another command's arguments
+    for t in command_words(toks):
+        base = command_name(t)
+        if base == "mkfs" or base.startswith("mkfs."):
             deny("`mkfs` (filesystem creation) is disabled without approval.")
         if base == "truncate":
-            deny("`truncate` is disabled without approval (can zero out files).")
+            gate("`truncate` can zero out files.")
 
     # git reset --hard / git clean -fd
     sub = parse_git(toks)[0]
     if sub == "reset" and "--hard" in toks:
-        deny("`git reset --hard` discards changes irreversibly — disabled without approval.")
+        gate("`git reset --hard` discards uncommitted changes for good.")
     if sub == "clean":
         flags = [x for x in toks if x.startswith("-")]
-        if has_force(flags) and any(
+        dry_run = "--dry-run" in flags or any("n" in short_letters(f) for f in flags)
+        if has_force(flags) and not dry_run and any(
             ("d" in short_letters(f) or "x" in short_letters(f)) for f in flags
         ):
-            deny("`git clean -fd/-fx` deletes untracked files — disabled without approval.")
+            gate("`git clean -fd/-fx` deletes untracked files for good.")
 
 
 def check_sql_drop(segment: str, tokens):
-    """Deny DROP TABLE/DATABASE only when a SQL client actually runs it."""
+    """Gate DROP TABLE/DATABASE only when a SQL client actually runs it."""
     invokes_sql = any(
         t.lstrip("\\").rsplit("/", 1)[-1] in SQL_CLIENTS for t in (tokens or [])
     )
     if not invokes_sql:
         return
     if re.search(r"\bDROP\s+(TABLE|DATABASE)\b", segment, re.I):
-        deny(
-            "`DROP TABLE/DATABASE` via a SQL client is disabled without approval. "
-            "Run it yourself if intended."
-        )
+        gate("`DROP TABLE/DATABASE` through a SQL client destroys that data.")
 
 
 def main() -> None:
     envelope = read_payload()  # fail open on a malformed envelope
-    cmd = bash_command(envelope)
+    # A here-document that only writes a file holds text, not commands.
+    cmd = strip_file_heredocs(bash_command(envelope))
     if not cmd:
         allow()
-    start = resolve_repo(None, envelope)
+    try:
+        judge(envelope, cmd)
+    except Exception:
+        # Fail open, as before, unless a rule already asked: a later crash must not
+        # turn that ask into a silent allow.
+        if not ASKS:
+            raise
+    if ASKS:
+        _ask("this needs your approval:\n" + "\n".join("- " + what for what in ASKS),
+             "git-safety hook: ")
+    # No rule matched — silent passthrough.
+
+
+def judge(envelope, cmd: str) -> None:
+    """Run every check on cmd. A deny exits at once; asks collect in ASKS."""
+    start = start_dir(envelope)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
     # segments the plain split below can't parse. The plain split stays too, so
@@ -759,7 +926,7 @@ def main() -> None:
     try:
         for argv in command_argvs(cmd, fallback=False):
             track_shell_state(argv)
-            check_argv(argv)
+            check_argv(argv, local=not argv.nested)
     except ValueError:
         reset_shell_state(start)
         for argv in command_argvs(cmd):
@@ -775,14 +942,14 @@ def main() -> None:
             continue  # couldn't parse quoting — fail open
 
         track_shell_state(tokens)
-        check_destructive(tokens)
+        check_destructive(tokens, local=True)
         check_sql_drop(segment, tokens)
         check_push_routes(tokens)
 
-        sub, repo_c, _, _ = parse_git(tokens)
+        sub, repo_c, sub_args, _ = parse_git(tokens)
         if sub is None:
             continue
-        repo = resolve_repo(repo_c, envelope)
+        repo = resolve_repo(repo_c, start)
 
         if sub == "commit":
             check_commit_on_main(repo)
@@ -792,8 +959,8 @@ def main() -> None:
             check_staged_secrets(repo, amend_all)
         elif sub == "add":
             check_add_secrets(tokens, repo)
-
-    # No rule matched — silent passthrough.
+        else:
+            track_branch_switch(sub, sub_args, repo)
 
 
 if __name__ == "__main__":

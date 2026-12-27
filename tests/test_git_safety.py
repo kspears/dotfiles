@@ -1,11 +1,13 @@
 """Behavior tests for dot_claude/hooks/executable_git-safety.py."""
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
-from hookrun import bash_payload, run_hook
+from hookrun import HOOKS_DIR, HookResult, bash_payload, run_hook
 
 HOOK = "git-safety.py"
 
@@ -39,6 +41,10 @@ def write(repo, path, text):
         fh.write(text)
 
 
+def seed(repo):
+    git(repo, "commit", "-q", "--allow-empty", "-m", "seed")
+
+
 class GitSafetyTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -48,26 +54,43 @@ class GitSafetyTestCase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def hook(self, command, cwd=None):
-        return run_hook(HOOK, bash_payload(command, cwd or self.feature), env=GIT_ENV)
+    def hook(self, command, cwd=None, ask=False):
+        return run_hook(HOOK, bash_payload(command, cwd or self.feature), env=GIT_ENV,
+                        args=["--ask"] if ask else [])
 
-    def assertDenied(self, command, cwd=None, mentions=None):
-        res = self.hook(command, cwd)
+    def assertDenied(self, command, cwd=None, mentions=None, ask=False):
+        res = self.hook(command, cwd, ask)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(res.denied, f"expected deny for {command!r}, got {res.stdout!r}")
         self.assertTrue(res.reason.startswith("blocked by git-safety hook: "), res.reason)
         if mentions:
             self.assertIn(mentions, res.reason)
 
-    def assertAllowed(self, command, cwd=None):
-        res = self.hook(command, cwd)
+    def assertAsked(self, command, cwd=None, mentions=()):
+        """With --ask: one well-formed ask naming every reason in `mentions`."""
+        res = self.hook(command, cwd, ask=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(res.asked, f"expected ask for {command!r}, got {res.stdout!r}")
+        self.assertTrue(res.reason.startswith("git-safety hook: this needs your approval:\n- "),
+                        res.reason)
+        for text in [mentions] if isinstance(mentions, str) else mentions:
+            self.assertIn(text, res.reason)
+        return res.reason
+
+    def assertAllowed(self, command, cwd=None, ask=False):
+        res = self.hook(command, cwd, ask)
         self.assertTrue(res.allowed, f"expected silent allow for {command!r}: {res.stdout}{res.stderr}")
+
+    def assertAllowedBothWays(self, command, cwd=None):
+        self.assertAllowed(command, cwd)
+        self.assertAllowed(command, cwd, ask=True)
 
 
 class CommitOnMainTest(GitSafetyTestCase):
     def setUp(self):
         super().setUp()
         self.main = make_repo(self.tmp, "main")
+        seed(self.main)  # a repository's first commit is allowed: see FirstCommitTest
 
     def test_commit_on_main_is_denied(self):
         for command in (
@@ -80,6 +103,7 @@ class CommitOnMainTest(GitSafetyTestCase):
 
     def test_commit_on_master_is_denied(self):
         master = make_repo(self.tmp, "master")
+        seed(master)
         self.assertDenied("git commit -m 'msg'", cwd=master, mentions="'master'")
 
     def test_dash_c_repo_is_checked_instead_of_cwd(self):
@@ -581,6 +605,455 @@ class DestructiveCommandTest(GitSafetyTestCase):
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
+
+
+class CommitOnMainFixesTest(GitSafetyTestCase):
+    """Each false positive passes, and the plain commit on a default branch next to
+    it is still denied."""
+
+    def setUp(self):
+        super().setUp()
+        self.main = make_repo(self.tmp, "main")
+        seed(self.main)
+        seed(self.feature)
+
+    def test_first_commit_of_a_repository_is_allowed(self):
+        fresh = make_repo(self.tmp, "master")
+        self.assertAllowedBothWays("git add . && git commit -m 'Initial commit'", cwd=fresh)
+        seed(fresh)
+        self.assertDenied("git add . && git commit -m 'second'", cwd=fresh, mentions="'master'")
+
+    def test_cd_decides_which_repository_is_judged(self):
+        self.assertAllowedBothWays(f"cd {self.feature} && git commit -m 'msg'", cwd=self.main)
+        self.assertAllowedBothWays(f"cd {self.tmp} && git -C feat-x commit -m 'msg'", cwd=self.main)
+        self.assertDenied(f"cd {self.main} && git commit -m 'msg'", mentions="'main'")
+        self.assertDenied(f"cd {self.tmp} && git -C main commit -m 'msg'", mentions="'main'")
+        # A directory the hook can't read is judged by where the command line starts.
+        self.assertDenied('cd "$REPO" && git commit -m msg', cwd=self.main, mentions="'main'")
+        # One that doesn't exist yet is judged by the repository around it.
+        self.assertDenied("mkdir -p new/dir && cd new/dir && git commit -m msg",
+                          cwd=self.main, mentions="'main'")
+
+    def test_missing_directory_is_not_judged_by_the_one_above_it(self):
+        # git fails in a directory that is not there, so nothing is committed; the
+        # repository above it has no say, as it never had.
+        gone = os.path.join(self.main, "worktrees", "gone")
+        self.assertAllowedBothWays("git commit -m msg", cwd=gone)
+        self.assertAllowedBothWays("cd sub && git commit -m msg", cwd=gone)
+        self.assertAllowedBothWays(f"git -C {gone} commit -m msg", cwd=self.feature)
+        self.assertAllowedBothWays("git -C worktrees/gone commit -m msg", cwd=self.main)
+        # The same for a -C the hook can't read: it is not the session's directory.
+        self.assertAllowedBothWays('git -C "$WORKTREE" commit -m msg', cwd=self.main)
+        self.assertAllowedBothWays('cd "$HOME" && git -C "$WORKTREE" commit -m msg',
+                                   cwd=self.main)
+
+    def test_opt_out_sentinel_is_found_from_a_subdirectory(self):
+        os.makedirs(os.path.join(self.main, "src"))
+        sub = os.path.join(self.main, "src")
+        self.assertDenied("git commit -m 'msg'", cwd=sub, mentions="'main'")
+        self.assertDenied("cd src && git commit -m 'msg'", cwd=self.main, mentions="'main'")
+        write(self.main, ".claude/allow-main-commits", "")
+        self.assertAllowedBothWays("git commit -m 'msg'", cwd=sub)
+        self.assertAllowedBothWays("cd src && git commit -m 'msg'", cwd=self.main)
+
+    def test_commit_after_leaving_the_default_branch_is_allowed(self):
+        git(self.main, "branch", "feat/existing")
+        for command in (
+            "git switch -c feat/y && git commit -m 'msg'",
+            "git checkout -b feat/y && git add . && git commit -m 'msg'",
+            "git switch --create feat/y; git commit -m 'msg'",
+            "git stash && git checkout -B feat/y origin/main && git stash pop && git commit -am x",
+            "git switch feat/existing && git commit -m 'msg'",
+            "git checkout feat/existing && git commit -m 'msg'",
+            "cd src 2>/dev/null; git switch -c feat/y && git commit -m 'msg'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command, cwd=self.main)
+
+    def test_commit_on_the_default_branch_is_still_denied_around_a_switch(self):
+        other = make_repo(self.tmp, "other")
+        write(self.main, "README.md", "x\n")
+        git(self.main, "add", "README.md")
+        git(self.main, "commit", "-q", "-m", "readme")
+        for command in (
+            # The commit comes first.
+            "git commit -m 'msg' && git switch -c feat/y",
+            # Another repository's branch changed, not this one's.
+            f"git -C {other} switch -c feat/y && git commit -m 'msg'",
+            f"cd {other} && git switch -c feat/y && cd {self.main} && git commit -m 'msg'",
+            # checkout of a path, not a branch.
+            "git checkout README.md && git commit -m 'msg'",
+            "git checkout -- feat/existing && git commit -m 'msg'",
+            # Back on a default branch, or onto one.
+            "git switch -c feat/y && git switch main && git commit -m 'msg'",
+            "git checkout -b master && git commit -m 'msg'",
+            # A branch name the hook can't read.
+            'git switch -c "$BRANCH" && git commit -m msg',
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, cwd=self.main, mentions="'main'")
+                self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
+
+
+class StagedDeletionTest(GitSafetyTestCase):
+    def setUp(self):
+        super().setUp()
+        write(self.feature, ".env", "KEY=1\n")
+        git(self.feature, "add", ".env")
+        git(self.feature, "commit", "-q", "-m", "a secret that should never have been here")
+
+    def test_staged_deletion_of_a_secret_file_is_allowed(self):
+        git(self.feature, "rm", "-q", "--cached", ".env")
+        self.assertAllowedBothWays("git commit -m 'stop tracking .env'")
+
+    def test_deletion_picked_up_by_commit_all_is_allowed(self):
+        os.remove(os.path.join(self.feature, ".env"))
+        self.assertAllowedBothWays("git commit -am 'remove .env'")
+
+    def test_staged_change_to_a_secret_file_is_still_denied(self):
+        write(self.feature, ".env", "KEY=2\n")
+        self.assertDenied("git commit -am 'msg'", mentions=".env")
+        git(self.feature, "add", ".env")
+        self.assertDenied("git commit -m 'msg'", mentions=".env")
+        self.assertDenied("git commit -m 'msg'", mentions=".env", ask=True)
+
+
+class DestructiveFixesTest(GitSafetyTestCase):
+    def test_truncate_and_mkfs_as_a_plain_word_are_allowed(self):
+        for command in (
+            "grep truncate notes.md",
+            "grep -rn 'truncate' src/ | head",
+            "echo truncate the log by hand",
+            "git log --grep truncate",
+            "rg -n mkfs docs/",
+            "man mkfs.ext4",
+            "python3 -c 'f.truncate(0)'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command)
+
+    def test_truncate_and_mkfs_as_the_command_still_block(self):
+        for command in (
+            "truncate -s 0 app.log",
+            "sudo truncate -s 0 app.log",
+            "LC_ALL=C truncate -s 0 app.log",
+            "find . -name '*.log' | xargs truncate -s 0",
+            "if [ -f app.log ]; then truncate -s 0 app.log; fi",
+            "for f in *.log; do truncate -s 0 $f; done",
+            "ssh host 'truncate -s 0 /var/log/app.log'",
+            "ssh host truncate -s 0 /var/log/app.log",
+            "bash -c 'truncate -s 0 app.log'",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="truncate")
+                self.assertAsked(command, mentions="truncate")
+        for command in (
+            "mkfs.ext4 /dev/sdb1",
+            "sudo mkfs.ext4 /dev/sdb1",
+            "sudo -n /sbin/mkfs -t ext4 /dev/sdb1",
+            "ssh host 'sudo mkfs.xfs /dev/sdb1'",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="mkfs")
+                self.assertDenied(command, mentions="mkfs", ask=True)
+
+    def test_dd_to_a_device_that_is_not_a_disk_is_allowed(self):
+        for command in (
+            "dd if=/dev/urandom of=/dev/null bs=1m count=10",
+            "dd if=disk.img of=/dev/stdout | gzip > disk.img.gz",
+            "dd if=big.bin of=/dev/null status=progress",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command)
+        for command in (
+            "dd if=/dev/zero of=/dev/disk2",
+            "sudo dd if=image.iso of=/dev/sda bs=4M",
+            "dd if=/dev/zero of=/dev/nullb0",
+            "dd if=/dev/zero of=/dev/null/../disk2",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="dd")
+                self.assertDenied(command, mentions="dd", ask=True)
+
+    def test_git_clean_dry_run_is_allowed(self):
+        for command in ("git clean -n", "git clean -nfd", "git clean -fd -n",
+                        "git clean -fdx --dry-run", "git clean -n -x -f"):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command)
+        for command in ("git clean -fd", "git clean -f -x", "git clean -ffdx"):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="git clean")
+                self.assertAsked(command, mentions="git clean")
+
+
+class FileHeredocTest(GitSafetyTestCase):
+    """A here-document that only writes a file is text. Any other is still code."""
+
+    def test_text_written_to_a_file_is_allowed(self):
+        for command in (
+            "cat > notes.md <<'EOF'\nNever run rm -rf build here.\nrm -rf build\n"
+            "git push --force\ngit reset --hard\nEOF",
+            "cat >> docs/runbook.md <<EOF\ngit push --force origin main\nEOF\ngit status",
+            "cat <<'EOF' > cleanup.sh\n#!/bin/sh\nrm -rf \"$1\"\nEOF\nls -l",
+            # Named again only as the message file of a commit or a pull request.
+            "cat > /tmp/msg.txt <<'EOF'\nStop git push --force in CI\n\nrm -rf build ran too.\nEOF\n"
+            "git commit -F /tmp/msg.txt",
+            "cat > body.md <<'EOF'\ngit reset --hard is gated now\nEOF\n"
+            "gh pr create --title x --body-file body.md",
+            "mkdir -p docs && cat > docs/x.md <<'EOF'\ntruncate -s 0 app.log\nEOF",
+            "tee notes.md <<'EOF'\npsql -c 'DROP TABLE users'\nEOF",
+            "cat > notes.md <<'EOF'\nIt's `git push -f` that hurts.\nEOF\ngit status",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command)
+
+    def test_code_in_a_here_document_still_blocks(self):
+        for command, mentions in (
+            ("bash <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
+            ("sh <<EOF\ngit push --force\nEOF", "force-push"),
+            ("ssh host <<'EOF'\ngit reset --hard\nEOF", "git reset --hard"),
+            ("cat <<'EOF' | sh\nrm -rf build\nEOF", "rm -rf"),
+            ("cat > run.sh <<'EOF' | sh\nrm -rf build\nEOF", "rm -rf"),
+            ("sudo tee /etc/cron.d/x <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
+            ("cat <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
+            # The file is named again, so the command line may run it.
+            ("cat > cleanup.sh <<'EOF'\nrm -rf build\nEOF\nbash cleanup.sh", "rm -rf"),
+            ("cat > /tmp/x.sh <<'EOF'\ngit push -f\nEOF\nchmod +x /tmp/x.sh && /tmp/x.sh",
+             "force-push"),
+            ("cat > msg.txt <<'EOF'\ngit reset --hard\nEOF\ngit commit -F msg.txt; sh msg.txt",
+             "git reset --hard"),
+            # The shell runs a substitution in an unquoted body.
+            ("cat > notes.md <<EOF\n$(git push -f)\nEOF", "force-push"),
+            # Only the body is dropped: the rest of the command line is still read.
+            ("cat > notes.md <<'EOF' && git push -f\ntext\nEOF", "force-push"),
+            ("cat > notes.md <<'EOF'\ntext\nEOF\ngit push -f", "force-push"),
+            ("cat > notes.md <<'EOF'\ntext\nEOF\necho \"$(git push -f)\"", "force-push"),
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions=mentions)
+                self.assertAsked(command, mentions=mentions)
+
+
+class RegenerableDeleteTest(GitSafetyTestCase):
+    """`rm -rf` is allowed only for a build or dependency directory, named literally,
+    that its repository ignores."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.feature, ".gitignore", "node_modules/\nbuild/\ntarget\ndata/\n.env\n")
+        for path in ("node_modules/pkg", "build/out", "data/db", "src", "dist/js",
+                     "web/node_modules/pkg", "web/src"):
+            os.makedirs(os.path.join(self.feature, path))
+        write(self.feature, "web/.gitignore", "node_modules/\n")
+        self.loose = os.path.join(self.tmp, "loose")  # not in any repository
+        os.makedirs(os.path.join(self.loose, "node_modules"))
+
+    def test_ignored_build_directories_are_allowed(self):
+        for command in (
+            "rm -rf node_modules",
+            "rm -fr build && ls",
+            "rm -r -f ./node_modules/ build",
+            "rm -rf node_modules 2>/dev/null",
+            "rm -rf build > /dev/null 2>&1; npm ci",
+            "cd web && rm -rf node_modules && npm ci",
+            "rm -rf web/node_modules",
+            f"rm -rf {self.feature}/node_modules",
+            f"rm -rf {self.feature}/web/../build",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command)
+
+    def test_anything_else_still_blocks(self):
+        os.symlink(os.path.join(self.feature, "src"), os.path.join(self.feature, "target"))
+        write(self.feature, "web/build", "a file, not a directory\n")
+        for command in (
+            "rm -rf src",                        # not ignored
+            "rm -rf dist",                       # the name alone is not enough
+            "rm -rf data",                       # ignored alone is not enough
+            "rm -rf .env",
+            "rm -rf node_modules src",           # every target has to pass
+            "rm -rf node_module*",               # a glob
+            "rm -rf {node_modules,build}",       # a brace list
+            'rm -rf "$DIR/node_modules"',        # a variable
+            "rm -rf ~/node_modules",
+            "rm -rf $(pwd)/node_modules",
+            "rm -rf target",                     # a link, to src
+            "rm -rf web/build",                  # a file
+            "rm -rf missing/node_modules",       # does not exist
+            "rm -rf node_modules/..",            # resolves to the repository
+            "rm -rf -- node_modules",
+            f"rm -rf {self.loose}/node_modules",  # no repository ignores it
+            f"cd {self.loose} && rm -rf node_modules",
+            "sudo rm -rf node_modules",          # not the command line's own rm
+            "find . -name node_modules -exec rm -rf {} +",
+            "ssh host 'rm -rf node_modules'",    # another machine's path
+            "ssh host rm -rf node_modules",
+            "docker exec web rm -rf node_modules",
+            "bash -c 'cd /srv/app && rm -rf node_modules'",
+            'echo "$(rm -rf node_modules)"',
+            "git -c alias.wipe='!rm -rf node_modules' wipe",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions="rm -rf")
+                self.assertAsked(command, mentions="rm -rf")
+
+    def test_directory_holding_a_tracked_file_still_blocks(self):
+        # git does not report a directory as ignored once a file in it is tracked.
+        self.assertAllowed("rm -rf build")
+        write(self.feature, "build/out/keep.txt", "x\n")
+        git(self.feature, "add", "-f", "build/out/keep.txt")
+        self.assertDenied("rm -rf build", mentions="rm -rf")
+        self.assertAsked("rm -rf build", mentions="rm -rf")
+
+
+class AskModeTest(GitSafetyTestCase):
+    """With --ask, what a user may approve asks; without it, everything denies."""
+
+    GATED = (
+        ("git push --force", "force-push"),
+        ("git push -f origin main", "force-push"),
+        ("git push --force-with-lease", "force-push"),
+        ("git push --force-w origin main", "force-push"),
+        ("git push --mirror", "mirror push"),
+        ("git push origin +main", "force-push"),
+        ("git send-pack --force ../remote.git main", "force-push"),
+        ("git -c remote.origin.push=+main push", "force-push"),
+        ("git config remote.origin.push '+refs/heads/*:refs/heads/*'", "force-push"),
+        ("git config remote.origin.mirror true", "mirror push"),
+        ("git remote add --mirror=push backup ../backup.git", "mirror push"),
+        ("git --config-env=remote.origin.push=REFSPEC push", "force-push"),
+        ("git -c alias.yolo='push --force' yolo origin main", "force-push"),
+        ("git config alias.pf '!git push -f origin HEAD'", "force-push"),
+        ("sh -c 'git push -f'", "force-push"),
+        ('echo "$(git push -f)"', "force-push"),
+        ("ssh host 'cd repo && git push --force'", "force-push"),
+        ("git reset --hard HEAD~1", "git reset --hard"),
+        ("git -c alias.r='reset --hard' r HEAD~1", "git reset --hard"),
+        ("git clean -fd", "git clean"),
+        ("truncate -s 0 app.log", "truncate"),
+        ("psql -c 'DROP TABLE users'", "DROP TABLE"),
+        ("ssh db \"psql app -c 'drop database prod'\"", "DROP TABLE"),
+        ("rm -rf src", "rm -rf"),
+        ("sudo /bin/rm -Rf /", "rm -rf"),
+        ("bash -c 'rm -rf build'", "rm -rf"),
+    )
+
+    def test_gated_commands_ask_with_the_flag_and_deny_without(self):
+        for command, mentions in self.GATED:
+            with self.subTest(command=command):
+                self.assertAsked(command, mentions=mentions)
+                self.assertDenied(command, mentions=mentions)
+
+    def test_stored_forcing_config_asks(self):
+        git(self.feature, "config", "remote.backup.mirror", "true")
+        self.assertAsked("git push backup", mentions="remote.backup.mirror")
+        self.assertDenied("git push backup", mentions="remote.backup.mirror")
+        self.assertAllowed("git push origin main", ask=True)
+
+    def test_one_ask_lists_every_reason_once(self):
+        reason = self.assertAsked(
+            "git reset --hard && rm -rf src && git push -f; truncate -s 0 app.log",
+            mentions=("git reset --hard", "rm -rf", "force-push", "truncate"))
+        self.assertEqual(reason.count("\n- "), 4, reason)
+        # The same rule reached twice is named once.
+        reason = self.assertAsked("rm -rf src; rm -rf docs; bash -c 'rm -rf lib'")
+        self.assertEqual(reason.count("\n- "), 1, reason)
+
+    def test_rules_nobody_approves_in_chat_deny_with_the_flag_too(self):
+        main = make_repo(self.tmp, "main")
+        seed(main)
+        self.assertDenied("git commit -m 'msg'", cwd=main, mentions="'main'", ask=True)
+        write(self.feature, ".env", "KEY=1\n")
+        self.assertDenied("git add .env", mentions=".env", ask=True)
+        git(self.feature, "add", ".env")
+        self.assertDenied("git commit -m 'msg'", mentions=".env", ask=True)
+        for command, mentions in (
+            ("mkfs.ext4 /dev/sdb1", "mkfs"),
+            ("dd if=/dev/zero of=/dev/disk2", "dd"),
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, mentions=mentions, ask=True)
+
+    def test_an_ask_never_hides_a_deny(self):
+        main = make_repo(self.tmp, "main")
+        seed(main)
+        write(self.feature, ".env", "KEY=1\n")
+        for command, cwd, mentions in (
+            ("git reset --hard && git add .env", None, ".env"),
+            ("git add .env; git reset --hard", None, ".env"),
+            ("rm -rf src; mkfs.ext4 /dev/sdb1", None, "mkfs"),
+            ("sudo mkfs.ext4 /dev/sdb1 && rm -rf src", None, "mkfs"),
+            ("git clean -fd && dd if=/dev/zero of=/dev/disk2", None, "dd"),
+            ("git push -f && git commit -m 'msg'", main, "'main'"),
+            ("truncate -s 0 app.log; git commit -m 'msg'", main, "'main'"),
+            ("psql -c 'DROP TABLE users' && git add .env", None, ".env"),
+            # The ask comes from one pass over the command line, the deny from another.
+            ("bash -c 'git reset --hard'; git add .env", None, ".env"),
+            ('echo "$(git push -f)"; git add .env', None, ".env"),
+            ("ssh host 'rm -rf /srv/app'; sudo mkfs.ext4 /dev/sdb1", None, "mkfs"),
+            ("git -c alias.r='reset --hard' r && git add .env", None, ".env"),
+            ("rm -rf src\ngit add .env", None, ".env"),
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, cwd=cwd, mentions=mentions, ask=True)
+                self.assertDenied(command, cwd=cwd)
+
+    def test_staged_secret_denies_behind_an_ask(self):
+        write(self.feature, ".env", "KEY=1\n")
+        git(self.feature, "add", ".env")
+        self.assertDenied("git reset --hard HEAD~1 && git commit -m 'msg'",
+                          mentions=".env", ask=True)
+
+    def test_a_crash_after_an_ask_still_asks(self):
+        # Run main() with one later check broken: the ask already collected must be
+        # sent, not lost to the fail-open exit.
+        script = os.path.join(HOOKS_DIR, "executable_" + HOOK)
+        code = (
+            "import importlib.util, sys\n"
+            "sys.argv = [sys.argv[1], *sys.argv[2:]]\n"
+            "spec = importlib.util.spec_from_file_location('hook', sys.argv[0])\n"
+            "hook = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(hook)\n"
+            "def broken(*args):\n"
+            "    raise RuntimeError('broken check')\n"
+            "hook.check_sql_drop = broken\n"
+            "hook.main()\n"
+        )
+
+        def run(command, *flags):
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", code, script, *flags],
+                input=json.dumps(bash_payload(command, self.feature)),
+                capture_output=True, text=True, env={**os.environ, **GIT_ENV}, check=False)
+            return HookResult(res.returncode, res.stdout, res.stderr)
+
+        res = run("git reset --hard", "--ask")
+        self.assertTrue(res.asked, res.stdout + res.stderr)
+        self.assertIn("git reset --hard", res.reason)
+        # Nothing asked: fail open as before, loudly.
+        res = run("ls", "--ask")
+        self.assertEqual((res.returncode, res.stdout), (1, ""), res.stderr)
+        # Without the flag the first gated rule denies before anything can break.
+        self.assertTrue(run("git reset --hard").denied)
+
+    def test_harmless_commands_stay_silent_with_the_flag(self):
+        for command in (
+            "rm -r build", "rm -f build.log", "git reset --soft HEAD~1", "git clean -n",
+            "git commit -m 'fix rm -rf handling'", "grep -n 'DROP TABLE' schema.sql",
+            "echo 'never run rm -rf here'", "git push origin main", "git push",
+            "git push --force-if-includes origin main", "bash -c 'git status'",
+            "git config alias.co checkout", "git -c alias.p=push p origin main",
+            'git push -u origin "$(git branch --show-current)"',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command, ask=True)
+
+    def test_malformed_envelopes_are_allowed_with_the_flag(self):
+        for payload in ("", "not json", "[]", {"tool_input": {}},
+                        {"tool_input": ["rm -rf /"]}):
+            with self.subTest(payload=payload):
+                res = run_hook(HOOK, payload, env=GIT_ENV, args=["--ask"])
+                self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
 class LongCommandTest(GitSafetyTestCase):
