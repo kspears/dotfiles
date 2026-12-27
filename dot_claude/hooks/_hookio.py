@@ -12,7 +12,7 @@ Importing this from a hook (the scripts run with an arbitrary cwd):
     from _hookio import allow, deny, read_payload
 
 FAIL-OPEN CONTRACT: a broken hook must never wedge the tool it gates. Everything
-here either allows or emits a well-formed deny; nothing raises on bad input. If
+here either allows or emits a well-formed deny or ask; nothing raises on bad input. If
 this module itself goes missing the import raises, the hook exits 1, and the
 harness treats a non-2 exit as a non-blocking error — loud on stderr, tool still
 proceeds. That is deliberate: a broken install should be noisy but not blocking.
@@ -37,20 +37,33 @@ def allow() -> None:
     sys.exit(0)
 
 
+def _decide(decision: str, reason: str, prefix: str = None) -> None:
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": (prefix or "") + reason,
+        }
+    }))
+    sys.exit(0)
+
+
 def deny(reason: str, prefix: str = None) -> None:
     """Emit the PreToolUse deny envelope and exit.
 
     Exits 0, not non-zero: the decision travels in the JSON body, and a non-zero
     exit would be read as a hook *error* rather than a deny.
     """
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (prefix or "") + reason,
-        }
-    }))
-    sys.exit(0)
+    _decide("deny", reason, prefix)
+
+
+def ask(reason: str, prefix: str = None) -> None:
+    """Emit the PreToolUse ask envelope and exit: the user is shown the reason and
+    decides. With nobody to answer, as in a headless run, the harness denies the
+    call and gives the reason to the model. Any hook's deny, and a deny rule in
+    settings, still wins over an ask.
+    """
+    _decide("ask", reason, prefix)
 
 
 def bash_command(payload: dict) -> str:
@@ -82,7 +95,17 @@ _RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch"}
 # Commands that run the command given after them: `sudo bash -c ...`, `env A=1 ps e`.
 WRAPPERS = {"sudo", "doas", "env", "nohup", "nice", "time", "timeout", "xargs", "exec",
             "command", "stdbuf", "ionice", "watch"}
+# Words that can come before a command: `then cat .env`, `{ cat .env; }`. (`time` is
+# a wrapper, which a scan past WRAPPERS already covers, options and all.)
+RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+class Argv(list):
+    """The words of one simple command. `nested` is True for one found inside another
+    command's quoted argument (`sh -c`, `ssh`, `eval`) or inside a substitution: it
+    may run on another machine or in another directory than the command line does."""
+    nested = False
 
 
 def lead_index(argv) -> int:
@@ -173,6 +196,147 @@ def quoted_substitutions(cmd: str):
             heredocs.append(m["sq"] or m["dq"] or m["word"])
 
 
+# Commands that only copy a here-document to a file or the terminal.
+_FILE_WRITERS = {"cat", "tee"}
+_SEPARATOR = re.compile(r"[;&|(){}`]")
+_PIPE = re.compile(r"(?<!\|)\|(?!\|)")
+_TO_FILE = re.compile(r"(?<![<>&\d])>>?[ \t]*([^\s&|;()<>]+)")
+_RUNS_IN_BODY = re.compile(r"\$\(|`")
+# The text of one simple command up to a file it is handed as a message to store:
+# `git commit -F`, `gh pr create --body-file`, `glab mr create --description-file`.
+_MESSAGE_FILE = re.compile(
+    r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*/)?(?:git|gh|glab)\s(?:[^\n]*\s)?"
+    r"(?:-F|--file|--body-file|--description-file)(?:=|\s+)[\"']?[^\s\"';&|<>]*")
+_COMMAND_START = ";&|\n(){}`"
+# Past this many file here-documents on one command line, or this many other
+# mentions of one file, the hook stops looking and keeps the body.
+_MAX_FILE_HEREDOCS = 16
+_MAX_MENTIONS = 8
+
+
+def _written_files(before: str, after: str):
+    """(names, start, end) if the simple command holding a here-document only stores
+    it: `cat` with its output sent to a file, or `tee`, as the command word itself
+    (not after `sudo`), with nothing piped onward. `before` and `after` are the header
+    line on each side of the `<<word`; `names` are the files it writes, and the
+    command runs from `start` in `before` to `end` in `after`. None otherwise."""
+    if ">(" in before or ">(" in after:
+        return None  # a process substitution runs what it is sent
+    separators = list(_SEPARATOR.finditer(before))
+    start = separators[-1].end() if separators else 0
+    segment = before[start:]
+    words = segment.split()
+    writer = words[0].rsplit("/", 1)[-1] if words else ""
+    if writer not in _FILE_WRITERS or _PIPE.search(after):
+        return None
+    end = _SEPARATOR.search(after)
+    tail = after[:end.start()] if end else after
+    files = _TO_FILE.findall(segment) + _TO_FILE.findall(tail)
+    if writer == "tee":
+        files += [w for w in words[1:] + tail.split() if not re.match(r"-|\d*[<>]", w)]
+    elif not files:
+        return None
+    names = [f.strip("\"'").rstrip("/").rsplit("/", 1)[-1]
+             for f in files if not f.startswith("/dev/")]
+    return names, start, len(tail)
+
+
+def _used_again(cmd: str, names, own, body) -> bool:
+    """True if cmd names one of the files outside the command that writes it (the
+    `own` span) and outside the here-document itself (the `body` span), other than
+    to hand it to git, gh or glab as a message file. A file that is named again may
+    be run (`bash x.sh`, `./x.sh`, `python3 x.py`), so its text is code after all."""
+    for name in names:
+        if not name:
+            return True  # a name the hook can't read
+        mentions = 0
+        for m in re.finditer(r"(?<!\w)" + re.escape(name) + r"(?!\w)", cmd):
+            at = m.start()
+            if own[0] <= at < own[1] or body[0] <= at < body[1]:
+                continue
+            mentions += 1
+            begin = max(cmd.rfind(c, 0, at) for c in _COMMAND_START) + 1
+            if mentions > _MAX_MENTIONS or not _MESSAGE_FILE.fullmatch(cmd, begin, at):
+                return True
+    return False
+
+
+def strip_file_heredocs(cmd: str) -> str:
+    """cmd without the here-document bodies that are only ever a file's content.
+
+    `cat > notes.md <<'EOF'` followed by prose is the usual way to write a file, and
+    a hook that reads the prose as commands blocks text that merely mentions one. A
+    body, with its `<<word`, is dropped only when all of this holds; every other one
+    stays and is read as code (`bash <<EOF`, `ssh host <<EOF`, `cat <<EOF | sh`,
+    `sudo tee f <<EOF`):
+
+      - `cat` with its output sent to a file, or `tee`, is the command it feeds,
+        directly: no wrapper before it, and no pipe after it on that line;
+      - the command line does not name that file again, so nothing on it can run
+        the file (`cat > x.sh <<EOF`, then `bash x.sh`). Handing it to git, gh or
+        glab as a message file (`git commit -F msg.txt`) is the one use allowed;
+      - it stands at the top level of the command line, not inside quotes, `$(...)`,
+        backticks or parentheses, and is the only here-document on its line;
+      - the shell runs nothing in the body: the delimiter is quoted, or the body
+        holds no `$(` and no backtick.
+
+    The rest of the header line (`cat > f <<EOF && make`) is kept. One pass, linear
+    in the length of cmd.
+    """
+    out, kept, pos, lookups = [], 0, 0, 0
+    # One [closing token, open parentheses, inside double quotes] per nesting level.
+    frames = [["", 0, False]]
+    pending = []  # (operator start, operator end, delimiter, literal, at top level)
+    while True:
+        frame = frames[-1]
+        closer, depth, quoted = frame
+        m = (_IN_QUOTES if quoted else _IN_CODE).search(cmd, pos)
+        if m is None:
+            break
+        tok = m.group()
+        pos = m.end()
+        if quoted:
+            if tok == '"':
+                frame[2] = False
+            elif tok in ("$(", "`"):
+                frames.append([")" if tok == "$(" else "`", 0, False])
+            continue
+        if tok == closer and (tok == "`" or not depth):
+            frames.pop()
+        elif tok == '"':
+            frame[2] = True
+        elif tok == "(":
+            frame[1] += 1
+        elif tok == ")":
+            frame[1] = max(depth - 1, 0)
+        elif tok == "`":
+            frames.append(["`", 0, False])
+        elif tok.startswith("<<") and tok != "<<<":
+            literal = m["word"] is None or "\\" in tok
+            pending.append((m.start(), m.end(), m["sq"] or m["dq"] or m["word"], literal,
+                            len(frames) == 1 and not depth))
+        elif tok == "\n" and pending:
+            newline = m.start()
+            for start, op_end, delimiter, literal, top in pending:
+                end = _heredoc_end(cmd, pos, delimiter)
+                if end < 0:
+                    return "".join(out) + cmd[kept:]  # unterminated: the rest is all body
+                line = cmd.rfind("\n", 0, start) + 1
+                written = None
+                if (top and len(pending) == 1 and lookups < _MAX_FILE_HEREDOCS
+                        and (literal or not _RUNS_IN_BODY.search(cmd, pos, end))):
+                    written = _written_files(cmd[line:start], cmd[op_end:newline])
+                if written:
+                    lookups += 1
+                    names, first, last = written
+                    if not _used_again(cmd, names, (line + first, op_end + last), (pos, end)):
+                        out += [cmd[kept:start], cmd[op_end:newline]]
+                        kept = end
+                pos = min(end + 1, len(cmd))
+            pending = []
+    return "".join(out) + cmd[kept:]
+
+
 def command_argvs(cmd: str, fallback: bool = True):
     """Yield the argv of each simple command in cmd, with quoting resolved, then those
     of the substitutions inside its double quotes. A substitution that can't be parsed
@@ -180,7 +344,9 @@ def command_argvs(cmd: str, fallback: bool = True):
     yield from _plain_argvs(cmd, fallback)
     for inner in quoted_substitutions(cmd):
         try:
-            yield from _plain_argvs(inner, fallback)
+            for argv in _plain_argvs(inner, fallback):
+                argv.nested = True
+                yield argv
         except ValueError:
             continue
 
@@ -207,7 +373,7 @@ def _plain_argvs(cmd: str, fallback: bool):
         if not fallback:
             raise
         tokens = re.findall(r"[^\s;&|()<>`]+|\n", cmd)
-    argv, redirect_target = [], False
+    argv, redirect_target = Argv(), False
     for tok in tokens + ["\n"]:
         if not tok or tok.strip(_PUNCT):  # a word ('' is a quoted empty argument)
             if redirect_target:
@@ -227,8 +393,10 @@ def _plain_argvs(cmd: str, fallback: bool):
         if _runs_commands(argv):
             for arg in argv:
                 if any(c.isspace() for c in arg):
-                    yield from command_argvs(arg, fallback)
-        argv = []
+                    for inner in command_argvs(arg, fallback):
+                        inner.nested = True
+                        yield inner
+        argv = Argv()
 
 
 # The last part of a .env or .dev.vars name that marks a template, such as

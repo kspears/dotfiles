@@ -30,9 +30,8 @@ class HookResult:
         """True for a silent passthrough: exit 0 and nothing on stdout."""
         return self.returncode == 0 and not self.stdout.strip()
 
-    @property
-    def denied(self) -> bool:
-        """True when stdout is exactly the PreToolUse deny envelope.
+    def _decided(self, decision: str) -> bool:
+        """True when stdout is exactly the PreToolUse envelope for `decision`.
 
         Checked strictly: the harness ignores an envelope it does not recognise,
         so a wrong event name or a missing key silently turns a deny into an allow.
@@ -44,17 +43,29 @@ class HookResult:
         return (
             set(spec) == {"hookEventName", "permissionDecision", "permissionDecisionReason"}
             and spec["hookEventName"] == "PreToolUse"
-            and spec["permissionDecision"] == "deny"
+            and spec["permissionDecision"] == decision
             and isinstance(spec["permissionDecisionReason"], str)
         )
+
+    @property
+    def denied(self) -> bool:
+        """True when stdout is exactly the PreToolUse deny envelope."""
+        return self._decided("deny")
+
+    @property
+    def asked(self) -> bool:
+        """True when stdout is exactly the PreToolUse ask envelope, checked as
+        strictly as a deny: an ask the harness ignores is an allow."""
+        return self._decided("ask")
 
     @property
     def reason(self) -> str:
         return self.output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def run_hook(name: str, payload, env=None) -> HookResult:
-    """Run hook `name` (e.g. "git-safety.py") with `payload` on stdin.
+def run_hook(name: str, payload, env=None, args=()) -> HookResult:
+    """Run hook `name` (e.g. "git-safety.py") with `payload` on stdin and `args` on
+    its command line.
 
     A str payload is sent as-is (for malformed-input cases); anything else is
     JSON-encoded.
@@ -63,7 +74,7 @@ def run_hook(name: str, payload, env=None) -> HookResult:
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
     # -B: the hooks import _hookio; keep its bytecode out of the source tree.
     res = subprocess.run(
-        [sys.executable, "-B", script],
+        [sys.executable, "-B", script, *args],
         input=stdin,
         capture_output=True,
         text=True,
