@@ -775,6 +775,16 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             f"cd {self.feature} &&\n  # don't block the shell\n  npm run dev &\n"
             "git commit -m msg\n# it's done",
             f"cd {self.feature} && npm run dev & # 5\" wide\ngit commit -m msg\n# 6\" tall",
+            # A `&` the hook's splitters cannot see: nested quotes in a substitution.
+            f"cd {self.feature} && echo \"last: $(grep -c \"don't\" f.txt)\" && sleep 0 &\n"
+            "git commit -m msg\necho \"$(grep -c \"can't\" f.txt)\"",
+            f"cd {self.feature} && echo \"$(grep -c \"don't\" f.txt)\" && sleep 0 &\n"
+            "git commit -m msg\n# it's done",
+            # ... and a plain one: bash leaves the shell where the line started.
+            f"cd {self.feature} && npm run dev &\ngit commit -m msg",
+            # Another repository named where only the shell sees it.
+            f"cd {self.feature} && echo \"$(grep -c \"don't\" f.txt)\" && "
+            f"export GIT_DIR={self.main}/.git\ngit commit -m msg\necho \"$(grep \"can't\" f.txt)\"",
             # A path through a directory that is not there: the shell's cd fails.
             f"cd {self.main}/gone/../../{os.path.basename(self.feature)}; git commit -m msg",
             f"cd {self.feature}/gone/..\ngit commit -m msg",
@@ -970,6 +980,16 @@ class FileHeredocTest(GitSafetyTestCase):
             with self.subTest(command=command):
                 self.assertAllowedBothWays(command)
 
+    def test_a_commit_between_two_here_documents_is_still_judged(self):
+        main = make_repo(self.tmp, "main")
+        seed(main)
+        command = ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ngit commit -m msg\n"
+                   "cat > b.txt <<'EOF'\nhi\nEOF")
+        self.assertDenied(command, cwd=main, mentions="'main'")
+        self.assertDenied(command, cwd=main, mentions="'main'", ask=True)
+        # A continued line inside the body is still only text.
+        self.assertAllowedBothWays("cat > notes.md <<'EOF'\nmake \\\n  clean\nrm -rf build\nEOF")
+
     def test_code_in_a_here_document_still_blocks(self):
         for command, mentions in (
             ("bash <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
@@ -979,6 +999,14 @@ class FileHeredocTest(GitSafetyTestCase):
             ("cat > run.sh <<'EOF' | sh\nrm -rf build\nEOF", "rm -rf"),
             ("sudo tee /etc/cron.d/x <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
             ("cat <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
+            # A backslash at the end of a body line, or of a comment, does not join the
+            # closing line to it: the commands after it are not part of a later body.
+            ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nrm -rf src\ncat > b.txt <<'EOF'\nhi\nEOF",
+             "rm -rf"),
+            ("cat > a.txt <<'EOF'\n-v a:b \\\nEOF\ngit push --force origin main\n"
+             "git commit -F - <<'EOF'\nmsg\nEOF", "force-push"),
+            ("cat > a.txt <<'EOF' # note \\\nEOF\ngit reset --hard\ncat > b.txt <<'EOF'\nhi\nEOF",
+             "git reset --hard"),
             # The file is named again, so the command line may run it.
             ("cat > cleanup.sh <<'EOF'\nrm -rf build\nEOF\nbash cleanup.sh", "rm -rf"),
             ("cat > /tmp/x.sh <<'EOF'\ngit push -f\nEOF\nchmod +x /tmp/x.sh && /tmp/x.sh",
@@ -997,156 +1025,24 @@ class FileHeredocTest(GitSafetyTestCase):
                 self.assertAsked(command, mentions=mentions)
 
 
-class RegenerableDeleteTest(GitSafetyTestCase):
-    """`rm -rf` is allowed only for a build or dependency directory, named literally,
-    that its repository ignores."""
+class IgnoredDirectoryDeleteTest(GitSafetyTestCase):
+    """`rm -rf` has no exception: a build directory its repository ignores is gated
+    like anything else, from wherever the command line says it runs."""
 
-    def setUp(self):
-        super().setUp()
-        write(self.feature, ".gitignore", "node_modules/\nbuild/\ntarget\ndata/\n.env\n")
-        for path in ("node_modules/pkg", "build/out", "data/db", "src", "dist/js",
-                     "web/node_modules/pkg", "web/src"):
+    def test_ignored_build_directory_is_gated_like_any_other(self):
+        write(self.feature, ".gitignore", "node_modules/\nbuild/\n")
+        for path in ("node_modules/pkg", "build/out"):
             os.makedirs(os.path.join(self.feature, path))
-        write(self.feature, "web/.gitignore", "node_modules/\n")
-        self.loose = os.path.join(self.tmp, "loose")  # not in any repository
-        os.makedirs(os.path.join(self.loose, "node_modules"))
-
-    def test_ignored_build_directories_are_allowed(self):
         for command in (
             "rm -rf node_modules",
             "rm -fr build && ls",
-            "rm -r -f ./node_modules/ build",
-            "rm -rf node_modules 2>/dev/null",
-            "rm -rf build > /dev/null 2>&1; npm ci",
-            f"cd {self.feature}/web && rm -rf node_modules && npm ci",
-            f"cd {self.feature}/web\nrm -rf node_modules; npm ci | tail -3",
-            "rm -rf web/node_modules",
-            f"rm -rf {self.feature}/node_modules",
-            f"rm -rf {self.feature}/web/../build",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowedBothWays(command)
-
-    def test_anything_else_still_blocks(self):
-        os.symlink(os.path.join(self.feature, "src"), os.path.join(self.feature, "target"))
-        write(self.feature, "web/build", "a file, not a directory\n")
-        for command in (
-            "rm -rf src",                        # not ignored
-            "rm -rf dist",                       # the name alone is not enough
-            "rm -rf data",                       # ignored alone is not enough
-            "rm -rf .env",
-            "rm -rf node_modules src",           # every target has to pass
-            "rm -rf node_module*",               # a glob
-            "rm -rf {node_modules,build}",       # a brace list
-            'rm -rf "$DIR/node_modules"',        # a variable
-            "rm -rf ~/node_modules",
-            "rm -rf $(pwd)/node_modules",
-            "rm -rf target",                     # a link, to src
-            "rm -rf web/build",                  # a file
-            "rm -rf missing/node_modules",       # does not exist
-            "rm -rf node_modules/..",            # resolves to the repository
-            "rm -rf -- node_modules",
-            f"rm -rf {self.loose}/node_modules",  # no repository ignores it
-            f"cd {self.loose} && rm -rf node_modules",
-            "sudo rm -rf node_modules",          # not the command line's own rm
-            "find . -name node_modules -exec rm -rf {} +",
-            "ssh host 'rm -rf node_modules'",    # another machine's path
-            "ssh host rm -rf node_modules",
-            "docker exec web rm -rf node_modules",
-            "bash -c 'cd /srv/app && rm -rf node_modules'",
-            'echo "$(rm -rf node_modules)"',
-            "git -c alias.wipe='!rm -rf node_modules' wipe",
+            f"cd {self.feature} && rm -rf node_modules && npm ci",
+            f"rm -rf {self.feature}/build",
+            'docker exec app sh -c "true && rm -rf build && ls"',
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="rm -rf")
                 self.assertAsked(command, mentions="rm -rf")
-
-    def test_a_line_the_hook_cannot_follow_still_blocks(self):
-        os.symlink(os.path.join(self.feature, "web"), os.path.join(self.loose, "link"))
-        # The delete may run somewhere other than where the hook would look.
-        elsewhere = (
-            f"pushd {self.feature} && popd && rm -rf node_modules",
-            f"cd {self.feature} && cd - && rm -rf node_modules",
-            f"(echo hi && cd {self.feature} && ls); rm -rf node_modules",
-            f"cd {self.feature} || true; rm -rf node_modules",
-            f"cd {self.feature} | cat; rm -rf node_modules",
-            f"test -f flag && cd {self.feature}; rm -rf node_modules",
-            f'echo "; cd {self.feature} ;"; rm -rf node_modules',
-            f"cd {self.feature} && npm run dev &\nrm -rf node_modules",
-            f"# cd {self.feature}\nrm -rf node_modules",
-            "cd link && cd .. && rm -rf node_modules",
-            # The shell does not expand a quoted tilde, so this cd fails.
-            'cd "~/app"; rm -rf node_modules',
-            'cd "~/app"\nrm -rf node_modules',
-            # Two comments with apostrophes hide the second cd from a quote-aware split.
-            f"cd {self.feature}\ntrue # don't\ncd {self.loose} # it's\nrm -rf node_modules",
-            f"cd {self.feature} && cd {self.loose} && rm -rf node_modules",
-            f"cd {self.feature}/gone/..; rm -rf node_modules",
-            f"cd {self.feature} &&\n  # don't wait\n  npm ci &\nrm -rf node_modules\n# it's stale",
-        )
-        here = (
-            # Only the one absolute cd at the head of a line is followed.
-            "cd web && rm -rf node_modules",
-            f"ls && cd {self.feature}/web && rm -rf node_modules",
-            f'cd "{self.feature}/web" && rm -rf node_modules',
-            # A line that changes branch is not followed either.
-            "git checkout main && rm -rf node_modules",
-            "git switch -c feat/y; rm -rf build",
-            f"if true; then cd {self.loose}; rm -rf node_modules; fi",
-            f"{{ cd {self.loose} && rm -rf node_modules; }}",
-            f"builtin cd {self.loose} && rm -rf node_modules",
-            'cd "$DIR" && rm -rf node_modules',
-            "cd -P web && rm -rf node_modules",
-            # A here-document's lines may be another machine's commands.
-            "ssh host <<'EOF'\nrm -rf node_modules\nEOF",
-            "ssh host bash -s <<'EOF'\nrm -rf build\nEOF",
-            "docker exec -i app sh <<'EOF'\nrm -rf node_modules\nEOF",
-        )
-        for cwd, commands in ((self.loose, elsewhere), (self.feature, here)):
-            for command in commands:
-                with self.subTest(command=command):
-                    self.assertDenied(command, cwd=cwd, mentions="rm -rf")
-                    self.assertAsked(command, cwd=cwd, mentions="rm -rf")
-
-    def test_directory_holding_a_tracked_file_still_blocks(self):
-        # git does not report a directory as ignored once a file in it is tracked.
-        self.assertAllowed("rm -rf build")
-        write(self.feature, "build/out/keep.txt", "x\n")
-        git(self.feature, "add", "-f", "build/out/keep.txt")
-        self.assertDenied("rm -rf build", mentions="rm -rf")
-        self.assertAsked("rm -rf build", mentions="rm -rf")
-        # However the ignore rule is written, and wherever in it the file sits.
-        write(self.feature, ".gitignore", "node_modules\n")
-        self.assertAllowed("rm -rf node_modules")
-        write(self.feature, "node_modules/pkg/patched.js", "x\n")
-        git(self.feature, "add", "-f", "node_modules/pkg/patched.js")
-        self.assertDenied("rm -rf node_modules", mentions="rm -rf")
-        self.assertAsked("rm -rf web/../node_modules", mentions="rm -rf")
-
-    def test_tracked_file_under_another_capitalization_still_blocks(self):
-        # `dist` is on disk; the index knows its file as `Dist/kept.txt`.
-        write(self.feature, ".gitignore", "dist\ntarget\n")
-        write(self.feature, "dist/kept.txt", "x\n")
-        git(self.feature, "add", "-f", "dist/kept.txt")
-        git(self.feature, "mv", "-f", "dist/kept.txt", "Dist/kept.txt")
-        # `Target` is on disk and in the index; the command names it `target`.
-        write(self.feature, "Target/kept.txt", "x\n")
-        git(self.feature, "add", "-f", "Target/kept.txt")
-        if not os.path.isdir(os.path.join(self.feature, "target")):
-            self.skipTest("the disk tells Target from target")
-        for command in ("rm -rf dist", "rm -rf target"):
-            self.assertDenied(command, mentions="rm -rf")
-            self.assertAsked(command, mentions="rm -rf")
-
-    def test_directory_that_is_a_repository_of_its_own_still_blocks(self):
-        # The repository around it ignores `target` and tracks nothing in it, but
-        # the one inside has files of its own.
-        inner = make_repo(self.feature, "target")
-        self.assertAllowed("rm -rf target")
-        write(inner, "notes.md", "x\n")
-        git(inner, "add", "notes.md")
-        self.assertDenied("rm -rf target", mentions="rm -rf")
-        self.assertAsked("rm -rf target", mentions="rm -rf")
 
 
 class AskModeTest(GitSafetyTestCase):

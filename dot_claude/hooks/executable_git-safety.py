@@ -21,22 +21,18 @@ denying. Every check still runs on the whole command line first: if any rule
 denies, the answer is that deny, and otherwise one ask lists every reason. Without
 the flag every rule denies.
 
-`rm -rf` of a build or dependency directory that its repository ignores is
-allowed without asking (see only_regenerable). Anything in a scratchpad is deleted
-with `sweep-scratch.py --clear`, which checks the path itself.
+Anything in a scratchpad is deleted with `sweep-scratch.py --clear`, which checks
+the path itself.
 
-What rule 1 and that allowance let through depends on the directory a command
-runs in. The hook does not emulate a shell: it knows that directory only for a
-plain command line that changes neither directory nor branch, or that begins with
-its one `cd /absolute/path` (see followable). On any other line (a second `cd`, a
-relative one, `git switch`, a subshell, `if`, a loop, a here-document, `&`) it lets
-nothing more through than it did before it followed any: the commit is judged from
-the directory the line starts in, and `rm -rf` is never allowed. A commit is
-always judged by the branch checked out when the hook runs.
+Rule 1 judges a commit in the directory the command line starts in, with one
+exception: a line that begins with its one `cd /absolute/path` is judged there
+(see followable). The hook does not emulate a shell, so any other line (a second
+`cd`, a relative one, `git switch`, `&`) is judged from where it starts, and a
+commit is always judged by the branch checked out when the hook runs.
 
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
 global options (`git -C /path commit`) don't slip past. A here-document that only
-writes a file is not read as commands (see strip_file_heredocs). Fails OPEN on
+writes a file is not read as commands (see bash_code). Fails OPEN on
 malformed input or git errors — a spurious block is worse than a missed edge case.
 """
 import fnmatch
@@ -49,8 +45,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, allow, bash_command, command_argvs, command_index, command_name,
-    quoted_substitutions, read_payload, strip_file_heredocs,
+    RESERVED, allow, bash_code, command_argvs, command_index, command_name,
+    quoted_substitutions, read_payload,
 )
 from _hookio import ask as _ask  # noqa: E402
 from _hookio import deny as _deny  # noqa: E402
@@ -65,22 +61,11 @@ ASKS = []  # their reasons, collected while every check runs
 CWD = "."
 SHELL_ENV = {}
 NEW_ALIASES = {}
-# The directory every command of the line runs in, when followable() can tell, or
-# None. Only then is a commit judged anywhere but where the line starts, and only
-# then is any recursive delete let through.
+# The directory of the `cd` the line begins with, when followable() can follow it,
+# or None. Only then is a commit judged anywhere but where the line starts.
 RUNS_IN = None
 DEFAULT_BRANCHES = ("main", "master")
 
-# Directories a build or an install recreates. `rm -rf` of one is allowed when its
-# repository ignores it; the name alone is not enough, and neither is being ignored
-# (.env files and local state are ignored too).
-REGENERABLE = {"node_modules", "dist", "build", ".build", "target", "DerivedData",
-               "__pycache__", ".venv"}
-# A path the shell rewrites before rm sees it: a glob, a brace list, a variable, a
-# substitution, `~`, or an escape.
-NOT_LITERAL = re.compile(r"[*?\[\]{}$`~\\]")
-# `2>/dev/null`, `>out`, `2>&1`, and a bare `>` or `2>>` whose file is the next word.
-REDIRECTION = re.compile(r"\d*(?:>>?|<)&?(.*)", re.S)
 # dd targets under /dev that are not disks.
 NOT_A_DISK = re.compile(r"of=/dev/(?:null|zero|stdout|stderr|tty|fd/\d+)")
 # A word that moves the shell's directory or git's branch, wherever it stands in
@@ -89,8 +74,11 @@ STATE_WORD = re.compile(r"(?<![\w/.-])(?:cd|chdir|pushd|popd|switch|checkout)(?!
 # The one `cd` the hook follows: first on the line, to an absolute path of plain
 # characters (no quote, `~`, variable, glob or space), then `&&`, `;` or a newline.
 HEAD_CD = re.compile(r"\s*cd[ \t]+(/[\w/.@+-]*)[ \t]*(?:&&|;|\n)")
-# What may join two commands of a line the hook follows. Anything else (`&`, which
-# puts the `&&` list before it in a subshell, `(`, `)`, a backtick) ends the following.
+# A `&` that is not half of `&&` or part of a redirection (`2>&1`, `&>file`). It puts
+# the `&&` list before it in a subshell, so a `cd` in that list moves nothing.
+LONE_AMPERSAND = re.compile(r"(?<![&>])&(?![&>])")
+# What may join two commands of a line the hook follows. Anything else (`(`, `)`, a
+# backtick) ends the following.
 JOINTS = re.compile(r"(?:&&|\|\||[;|\n])*")
 # Words that open or close a block of shell control flow, or a function.
 BLOCK_WORDS = RESERVED | {"}", "for", "case", "select", "function", "coproc",
@@ -266,9 +254,9 @@ def start_dir(envelope) -> str:
 
 
 def resolve_repo(repo_c, start: str) -> str:
-    """The directory a git command runs in: its -C, read from the directory the line
-    runs in when followable() can tell, and otherwise from `start`, as it was before
-    the hook followed any `cd`. A -C the hook can't read or that isn't there, and a
+    """The directory a git command runs in: its -C, read from the directory of the
+    `cd` the line begins with when followable() follows it, and otherwise from
+    `start`, as it was before the hook followed any `cd`. A -C the hook can't read or that isn't there, and a
     missing `start`, are returned as they are: the hook's own git call fails there
     and the commit is allowed, as it always has been."""
     path = RUNS_IN or start
@@ -470,38 +458,37 @@ def misreadable_comment(cmd: str) -> bool:
     return False
 
 
-def followable(cmd: str, start: str):
-    """The directory every command of cmd runs in, or None if the hook can't tell.
+def followable(cmd: str):
+    """The directory the commands of cmd run in, when that is the directory of a
+    `cd` the line begins with; None if there is no such `cd` or the hook can't be
+    sure of it.
 
-    The hook does not emulate a shell. It tells in two cases only:
+    The hook does not emulate a shell. It follows one form only: the line begins
+    with `cd` to an absolute path of plain characters (HEAD_CD), joined to the rest
+    by `&&`, `;` or a newline. What could send a later command somewhere else is
+    looked for in the text of the line itself, quoted or not, because quoting the
+    hook's splitters misread can hide it from them and not from the shell:
 
-      - nothing on the line moves the directory or the branch: no STATE_WORD
-        anywhere in its text, quoted or not. Every command runs in `start`;
-      - the line begins with the one `cd` it follows (HEAD_CD: an absolute path of
-        plain characters with no `..`, to a directory that is there, joined to the
-        rest by `&&`, `;` or a newline) and holds no other STATE_WORD. Every later
-        command runs in that directory.
+      - any other STATE_WORD: a second `cd`, `pushd`, `git switch`, `git checkout`.
+        The hook does not guess which branch a later commit lands on;
+      - a LONE_AMPERSAND: in `cd x && build &` the `cd` runs in a subshell;
+      - OTHER_REPOSITORY: git aimed at a repository other than the directory's.
 
-    Either way the line has to be a plain run of commands: joined by `&&`, `;`,
-    newlines, pipes and `||` only (JOINTS), with no here-document, whose body may be
-    another shell's commands, no `if`, loop, `{ }` or function (BLOCK_WORDS), no
-    git command that names another repository (OTHER_REPOSITORY), and no comment
-    the splitters may misread (misreadable_comment).
-
-    A line with `git switch` or `git checkout` on it is never followed: the hook
-    does not guess which branch a later commit lands on.
+    The path is taken as typed: it must be there, be enterable, and hold no `..`,
+    which a shell resolves by name and the file system through a link. And the
+    line has to be a plain run of commands: joined by `&&`, `;`, newlines, pipes and
+    `||` only (JOINTS), with no here-document, whose body may be another shell's
+    commands, no `if`, loop, `{ }` or function (BLOCK_WORDS), and no comment the
+    splitters may misread (misreadable_comment).
     """
-    words = STATE_WORD.findall(cmd)
     head = HEAD_CD.match(cmd)
-    if words and (words != ["cd"] or not head):
+    if not head or STATE_WORD.findall(cmd) != ["cd"]:
         return None
-    directory = head.group(1) if words else start
-    # The path as typed has to be there and open: `cd /a/gone/../b` fails in a shell.
-    # And no `..`, which a shell resolves by name and the file system through a link.
-    if words and (".." in directory.split("/") or not os.path.isdir(directory)
-                  or not os.access(directory, os.X_OK)):
+    directory = head.group(1)
+    if (".." in directory.split("/") or not os.path.isdir(directory)
+            or not os.access(directory, os.X_OK)):
         return None
-    if misreadable_comment(cmd):
+    if LONE_AMPERSAND.search(cmd) or OTHER_REPOSITORY.search(cmd) or misreadable_comment(cmd):
         return None
     try:
         argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
@@ -512,9 +499,7 @@ def followable(cmd: str, start: str):
             return None
         if not (JOINTS.fullmatch(argv.before) and JOINTS.fullmatch(argv.after)):
             return None
-        if any(OTHER_REPOSITORY.match(word) for word in argv):
-            return None
-    if words and (not argvs or list(argvs[0]) != ["cd", head.group(1)]):
+    if not argvs or list(argvs[0]) != ["cd", directory]:
         return None
     return directory
 
@@ -789,11 +774,10 @@ def check_push_routes(tokens, depth=0):
         check_alias_call(sub, sub_args, global_opts, scope, depth)
 
 
-def check_argv(argv, depth=0, local=False):
+def check_argv(argv, depth=0):
     """Rules that apply to a command wherever it came from: an alias expansion, or
-    the quote-aware split that also reaches into sh -c, eval and ssh. `local` says
-    the command line itself runs it, here, so its paths can be looked at."""
-    check_destructive(argv, local)
+    the quote-aware split that also reaches into sh -c, eval and ssh."""
+    check_destructive(argv)
     check_sql_drop(" ".join(argv), argv)
     check_push_routes(argv, depth)
 
@@ -854,61 +838,7 @@ def clean_dry_run(args) -> bool:
     return False
 
 
-def rm_targets(args):
-    """The paths in rm's arguments, or None when they can't be told apart from
-    options (after `--`). Redirections left in by the plain split are skipped."""
-    targets, skip = [], False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        redirect = REDIRECTION.fullmatch(arg)
-        if redirect:
-            skip = not redirect.group(1)  # `2>` alone: the file is the next word
-        elif arg == "--":
-            return None
-        elif not arg.startswith("-"):
-            targets.append(arg)
-    return targets
-
-
-@functools.lru_cache(maxsize=None)
-def is_ignored(real: str) -> bool:
-    """True if the repository around the real path ignores it and git tracks nothing
-    in it: a file added with `git add -f` may hold edits no build brings back. The
-    tracked files are asked for by name without regard to capitalization, since a
-    disk may not tell `Dist` from `dist`, and from inside the directory, where one
-    that is a repository of its own answers for itself. Cached: both passes over
-    the command line ask."""
-    parent, name = os.path.split(real)
-    return (run_git(parent, "check-ignore", "-q", "--", real) is not None
-            and run_git(parent, "ls-files", "--", f":(icase){name}") == ""
-            and run_git(real, "ls-files") == "")
-
-
-def only_regenerable(targets) -> bool:
-    """True if every path is, literally, an existing directory with a REGENERABLE
-    name that git reports as ignored in the repository it is in. The real path is
-    asked about, so a link among its parents can't point the check at another
-    repository, and a link as the target itself is refused."""
-    if not targets:
-        return False
-    for target in targets:
-        if NOT_LITERAL.search(target):
-            return False
-        path = os.path.join(RUNS_IN, target).rstrip("/")
-        if os.path.islink(path) or not os.path.isdir(path):
-            return False
-        real = os.path.realpath(path)
-        if os.path.basename(real) not in REGENERABLE or not is_ignored(real):
-            return False
-    return True
-
-
-def check_destructive(tokens, local=False):
-    """`local` is True when the command line runs these tokens itself, in CWD: not
-    through ssh, `sh -c`, a substitution or an alias. Only then can a path in them
-    be looked up on this machine."""
+def check_destructive(tokens):
     toks = strip_message_args(tokens)
 
     # rm with recursive AND force (path-prefixed / backslash-escaped ok), as any word:
@@ -918,9 +848,6 @@ def check_destructive(tokens, local=False):
             continue
         flags = [x for x in toks[i + 1:] if x.startswith("-")]
         if not (has_recursive(flags) and has_force(flags)):
-            continue
-        if (local and RUNS_IN and i == command_index(toks)
-                and only_regenerable(rm_targets(toks[i + 1:]))):
             continue
         gate("`rm -rf`-style recursive force delete: nothing brings the files back. "
              "(A path inside a Claude Code scratchpad is deleted with "
@@ -965,7 +892,7 @@ def check_sql_drop(segment: str, tokens):
 def main() -> None:
     envelope = read_payload()  # fail open on a malformed envelope
     # A here-document that only writes a file holds text, not commands.
-    cmd = strip_file_heredocs(bash_command(envelope))
+    cmd = bash_code(envelope)
     if not cmd:
         allow()
     try:
@@ -985,7 +912,7 @@ def judge(envelope, cmd: str) -> None:
     """Run every check on cmd. A deny exits at once; asks collect in ASKS."""
     global RUNS_IN
     start = start_dir(envelope)
-    RUNS_IN = followable(cmd, start)
+    RUNS_IN = followable(cmd)
 
     # Quote-aware pass: also sees a command inside sh -c, eval, ssh or $(...), and
     # segments the plain split below can't parse. The plain split stays too, so
@@ -1015,7 +942,7 @@ def judge(envelope, cmd: str) -> None:
     try:
         for argv in command_argvs(cmd, fallback=False):
             track_shell_state(argv)
-            check_argv(argv, local=not argv.nested)
+            check_argv(argv)
     except ValueError:
         reset_shell_state(start)
         for argv in command_argvs(cmd):
@@ -1031,7 +958,7 @@ def judge(envelope, cmd: str) -> None:
             continue  # couldn't parse quoting — fail open
 
         track_shell_state(tokens)
-        check_destructive(tokens, local=True)
+        check_destructive(tokens)
         check_sql_drop(segment, tokens)
         check_push_routes(tokens)
 

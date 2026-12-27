@@ -399,6 +399,9 @@ TEXT_NOT_COMMANDS = {
             "tee docs/secrets.md <<'EOF'\nop item get login --fields password\nEOF",
             "cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
             "git commit -F /tmp/msg.txt",
+            # A continued line inside the body is still only text.
+            "cat > notes.md <<'EOF'\ncurl -s https://example.com \\\n  -H 'x: y'\n"
+            "systemctl show nginx\nEOF",
         ],
         [
             ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
@@ -409,6 +412,14 @@ TEXT_NOT_COMMANDS = {
             ("cat > notes.md <<'EOF'\ntext\nEOF\nsystemctl show nginx", "systemctl show"),
             ("cat > notes.md <<'EOF' && cat .env\ntext\nEOF", "holds secrets"),
             ("cat > copy.txt <<'EOF' < .env\ntext\nEOF", "holds secrets"),
+            # A backslash at the end of a body line, or of a comment, does not join the
+            # closing line to it: the commands after it are not part of a later body.
+            ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nsystemctl show nginx\n"
+             "cat > b.txt <<'EOF'\nhi\nEOF", "systemctl show"),
+            ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+             "holds secrets"),
+            ("cat > a.txt <<'EOF' # note \\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+             "holds secrets"),
             # The file is named again, so the command line may run it.
             ("cat > dump.sh <<'EOF'\nsystemctl show nginx\nEOF\nbash dump.sh", "systemctl show"),
             ("cat > /tmp/d.sh <<'EOF'\ncat /proc/1/environ\nEOF\nchmod +x /tmp/d.sh; /tmp/d.sh",

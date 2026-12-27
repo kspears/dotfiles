@@ -7,7 +7,9 @@ from hookrun import HOOKS_DIR
 
 sys.path.insert(0, HOOKS_DIR)
 sys.dont_write_bytecode = True  # keep _hookio's bytecode out of the source tree
-from _hookio import command_argvs, strip_file_heredocs  # noqa: E402
+from _hookio import (  # noqa: E402
+    bash_code, bash_command, command_argvs, strip_file_heredocs,
+)
 
 BODY = "rm -rf build\n"
 
@@ -107,6 +109,43 @@ class StripFileHeredocsTest(unittest.TestCase):
                 started = time.monotonic()
                 strip_file_heredocs(filler)
                 self.assertLess(time.monotonic() - started, 5)
+
+
+class BashCodeTest(unittest.TestCase):
+    """bash_code() drops file here-documents, but nothing from a command whose
+    closing line a joined continuation may have moved."""
+
+    @staticmethod
+    def payload(command):
+        return {"tool_input": {"command": command}}
+
+    def test_file_bodies_are_dropped(self):
+        for command in (
+            f"cat > f <<'EOF'\n{BODY}EOF\nls",
+            f"cat > f <<'EOF'\nmake \\\n  clean\n{BODY}EOF\nls",
+        ):
+            with self.subTest(command=command):
+                self.assertNotIn(BODY.strip(), bash_code(self.payload(command)))
+
+    def test_nothing_is_dropped_when_a_closing_line_follows_a_continued_one(self):
+        between = "git status\n"
+        for command in (
+            # The shell joins nothing in a body whose delimiter is quoted ...
+            f"cat > a <<'EOF'\nroot = C:\\data\\\nEOF\n{between}cat > b <<'EOF'\nhi\nEOF",
+            f"cat > a <<\"EOF\"\nx \\\n\tEOF\n{between}cat > b <<'EOF'\nhi\nEOF",
+            # ... nor after a comment.
+            f"cat > a <<'EOF' # note \\\nEOF\n{between}cat > b <<'EOF'\nhi\nEOF",
+            # Two continued lines in a row.
+            f"cat > a <<'END'\nx \\\ny \\\nEND\n{between}cat > b <<'END'\nhi\nEND",
+        ):
+            with self.subTest(command=command):
+                payload = self.payload(command)
+                self.assertEqual(bash_code(payload), bash_command(payload))
+                self.assertIn(between.strip(), bash_code(payload))
+
+    def test_missing_command_is_empty(self):
+        for payload in ({}, {"tool_input": None}, {"tool_input": {"command": 3}}):
+            self.assertEqual(bash_code(payload), "")
 
 
 class NestedArgvTest(unittest.TestCase):

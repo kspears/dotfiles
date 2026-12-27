@@ -30,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name, deny,
-    is_env_file, lead_index, quoted_substitutions, read_payload, strip_file_heredocs,
+    WRAPPERS, allow, bash_code, command_argvs, command_index, command_name, deny,
+    is_env_file, lead_index, quoted_substitutions, read_payload,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -636,7 +636,7 @@ def main() -> None:
                 deny(READ_REASON, PREFIX)
         allow()
     # A here-document that only writes a file holds text, not commands.
-    cmd = strip_file_heredocs(bash_command(payload))
+    cmd = bash_code(payload)
     if not cmd:
         allow()
 

@@ -74,11 +74,13 @@ def bash_command(payload: dict) -> str:
     continuations keeps a flag on the next line (`git push \\<newline> --force`)
     in the same segment as its command.
     """
+    return _CONTINUATION.sub(r"\1 ", _typed_command(payload))
+
+
+def _typed_command(payload: dict) -> str:
     tool_input = payload.get("tool_input")
     cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(cmd, str):
-        return ""
-    return _CONTINUATION.sub(r"\1 ", cmd)
+    return cmd if isinstance(cmd, str) else ""
 
 
 def command_name(word: str) -> str:
@@ -350,6 +352,31 @@ def strip_file_heredocs(cmd: str) -> str:
                 pos = min(end + 1, len(cmd))
             pending = []
     return "".join(out) + cmd[kept:]
+
+
+_HEREDOC_WORD = re.compile(
+    r"""<<-?[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][\w-]*))""")
+# A continued line's end, and the line after it without its leading tabs.
+_CONTINUED_INTO = re.compile(r"(?<!\\)(?:\\\\)*\\\r?\n(?=\t*([^\r\n]*))")
+
+
+def _joins_a_closing_line(typed: str) -> bool:
+    """True if joining continued lines joins a line that may close a here-document
+    to the line before it. A shell does not join lines in a body whose delimiter is
+    quoted, nor after a comment: there the here-document ends at that line, and a
+    hook that has joined it away reads on to a later line of the same name, taking
+    the commands in between for the body."""
+    words = {a or b or c for a, b, c in _HEREDOC_WORD.findall(typed)}
+    return bool(words) and any(m.group(1) in words for m in _CONTINUED_INTO.finditer(typed))
+
+
+def bash_code(payload: dict) -> str:
+    """bash_command() without the here-document bodies that are only a file's
+    content (see strip_file_heredocs), which is what a hook judges as commands.
+    Nothing is dropped from a command whose here-documents the joined lines may
+    misplace (see _joins_a_closing_line)."""
+    cmd = bash_command(payload)
+    return cmd if _joins_a_closing_line(_typed_command(payload)) else strip_file_heredocs(cmd)
 
 
 def command_argvs(cmd: str, fallback: bool = True):

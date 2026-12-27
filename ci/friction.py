@@ -27,7 +27,7 @@ replay runs the PreToolUse hooks of a git ref (--base, default origin/master) an
 of the working tree over each distinct command in a dump, the working tree's
 git-safety.py both without and with --ask, and counts how the decisions differ.
 The hooks read the command and never run it. Rules that look at a repository
-(commit on a default branch, staged secrets, ignored directories) see it as it is
+(commit on a default branch, staged secrets) see it as it is
 today, not as it was, so a change in those rows needs a second look. --out writes
 the changed commands to a scratch file for that.
 """
