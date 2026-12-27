@@ -481,6 +481,9 @@ TEXT_NOT_COMMANDS = {
             "ssh web1 'systemctl show -p ActiveState --value nginx'",
             "ssh web1 'systemctl show -p ActiveState nginx; uptime'",
             "systemctl show -p ActiveState 'nginx.service'",
+            "systemctl show -p ActiveState nginx 2>&1",
+            "systemctl show --no-pager -pActiveState \\\n  -p SubState nginx 2>/dev/null",
+            "# don't restart\nsystemctl show -p ActiveState 'web'",
             "ssh web1 \"systemctl show -p ActiveState 'nginx.service'\" -p 2222",
         ],
         [
@@ -500,6 +503,18 @@ TEXT_NOT_COMMANDS = {
             ("ssh web1 'systemctl show -p ActiveState \"nginx\" -p Environment'",
              "systemctl show"),
             ("systemctl show -p ActiveState 'nginx' -p Environment", "systemctl show"),
+            # An apostrophe in a comment before it throws the quote tracking off.
+            ("# don't restart\nsystemctl show -p ActiveState 'web' -p Environment",
+             "systemctl show"),
+            # An option the hook does not know may name a property: clustered, shortened.
+            ("systemctl show -p ActiveState -ap Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState --prop Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState --prop=Environment web", "systemctl show"),
+            # The list goes on after a redirection and over a line continuation.
+            ("systemctl show -p ActiveState 2>&1 -p Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState &>/dev/null -p Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState web \\\n  -p Environment", "systemctl show"),
+            ("systemctl show web -pEnvironment", "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
             # A -p that belongs to another command says nothing about this one.

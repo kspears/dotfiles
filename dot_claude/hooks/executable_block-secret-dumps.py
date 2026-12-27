@@ -463,8 +463,13 @@ def without_data_words(cmd: str) -> str:
 
 # --- systemctl show (text-based) ---------------------------------------------------
 # The rest of the simple command, as far as the hook can tell where it ends.
-SYSTEMCTL_SHOW = re.compile(r"\bsystemctl\s+show\b([^\n;&|)`]*)", re.I)
-SHOWN_PROPERTY = re.compile(r"(?<!\S)(?:-[pP]|--property)(?:=|[ \t]*)(\S*)")
+# The words after `systemctl show`, to the end of the command: through a line
+# continuation and the `&` of a redirection (`2>&1`, `&>file`).
+SYSTEMCTL_SHOW = re.compile(
+    r"\bsystemctl\s+show\b((?:\\\n|[^\n;&|)`]|(?<=>)&|&(?=>))*)", re.I)
+# Options that take no value and choose no property.
+SYSTEMCTL_PLAIN_OPTIONS = {"--no-pager", "--value", "--user", "--system", "--full",
+                           "-l", "--all", "-a", "-q", "--quiet"}
 QUOTE_OR_ESCAPE = re.compile(r"""\\.|['"]""", re.S)
 
 
@@ -486,12 +491,31 @@ def systemctl_shows_environment(text: str) -> bool:
             elif not quote and mark in "'\"":
                 quote = mark
         pos = m.start()
-        args = m.group(1).partition(quote)[0] if quote else m.group(1)
-        named = SHOWN_PROPERTY.findall(args.replace("'", "").replace('"', ""))
-        if not named or any(not re.fullmatch(r"[\w,]+", names)
-                            or "environment" in names.lower() for names in named):
+        # Read it both ways: the quote tracking above is off when a quote character
+        # stands in a comment, and then the list goes on past the cut.
+        readings = {m.group(1), m.group(1).partition(quote)[0] if quote else m.group(1)}
+        if not all(names_safe_properties(args) for args in readings):
             return True
     return False
+
+
+def names_safe_properties(args: str) -> bool:
+    """True if these words after `systemctl show` name the properties to print, none
+    is an Environment one, and every option among them is one the hook knows: a
+    clustered or shortened option (`-ap`, `--prop`) may name a property unseen."""
+    words = iter(args.replace("\\\n", " ").replace("'", "").replace('"', "").split())
+    named = []
+    for word in words:
+        if word in ("-p", "-P", "--property"):
+            named.append(next(words, ""))
+        elif word.startswith("--property="):
+            named.append(word.partition("=")[2])
+        elif re.fullmatch(r"-[pP].+", word):
+            named.append(word[2:])
+        elif word.startswith("-") and word not in SYSTEMCTL_PLAIN_OPTIONS:
+            return False
+    return bool(named) and all(re.fullmatch(r"[\w,]+", names)
+                               and "environment" not in names.lower() for names in named)
 
 
 SECRET_FILE_REASON = (
