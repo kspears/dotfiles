@@ -30,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
-    lead_index, read_payload,
+    RESERVED, WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
+    lead_index, quoted_substitutions, read_payload, strip_file_heredocs,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -292,9 +292,6 @@ READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", 
 # it (`-e`, `-f`, also attached as in `-eTOKEN`).
 SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
 PATTERN_LONG = {"--regexp", "--file", "--expression", "--from-file"}
-# Words that can come before a command: `then cat .env`, `{ cat .env; }`. (`time` is
-# a wrapper, which the reader scan already looks past, options and all.)
-RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 # Options under which a searcher or diff prints no line of the file: a count, file
 # names, or only an exit status. Each tool's own, since a letter can mean something
 # else elsewhere (`diff -c` prints a context diff, `rg -L` follows links).
@@ -365,6 +362,117 @@ def redirects_secret_file(text: str) -> bool:
     return any(is_secret_file(m.group(2)) for m in INPUT_REDIRECT.finditer(text))
 
 
+# --- words that are only ever data ----------------------------------------------
+# The text rules read the whole command line, so they also fire on text that names a
+# command without running it. Two kinds of word are plain data and are taken out
+# first: the pattern or script a searcher is given (`grep 'systemctl show' notes.md`)
+# and the message of a `git commit`.
+#
+# One redirection, shell word (quoted parts included), or character that ends a
+# simple command.
+SHELL_TOKEN = re.compile(
+    r"""(?P<redirect>\d*(?:&>>?|>>?&?|<&?)\d*-?)"""
+    r"""|(?P<word>(?:[^\s;&|()<>`'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)"""
+    r"""|(?P<end>[;&|()`\n])""", re.S)
+DATA_HINT = re.compile(r"\b(?:e?grep|fgrep|rg|ag|sed|jq|commit)\b")
+PATTERN_OPTS = {"-e", "--regexp", "--expression"}
+MESSAGE_OPT = re.compile(r"--message|-[a-zA-Z]*m")
+MESSAGE_ATTACHED = re.compile(r"--message=.*|-[a-zA-Z]*m.+", re.S)
+
+
+def simple_commands(cmd: str):
+    """The words of each simple command on the command line, each as
+    (word, start, end), without redirections and the files they name. Commands
+    inside another command's quoted argument are not split out."""
+    words, target = [], False
+    for m in SHELL_TOKEN.finditer(cmd):
+        if m["end"]:
+            if words:
+                yield words
+            words, target = [], False
+        elif m["redirect"]:
+            # `2>&1` names its target itself; after `>` or `2>` it is the next word.
+            target = not (m["redirect"][-1].isdigit() or m["redirect"].endswith("-"))
+        elif target:
+            target = False
+        else:
+            words.append((m["word"], m.start(), m.end()))
+    if words:
+        yield words
+
+
+def unquoted(word: str) -> str:
+    if not any(c in word for c in "'\"\\"):
+        return word  # also keeps shlex, which is slow on one very long word, off it
+    try:
+        parts = shlex.split(word)
+    except ValueError:
+        return word
+    return parts[0] if parts else ""
+
+
+def data_spans(words):
+    """(start, end) of the words of one simple command that are data: a searcher's
+    pattern, or a `git commit` message."""
+    plain = [unquoted(w) for w, _, _ in words]
+    lead = 0
+    while lead < len(plain) and plain[lead] in RESERVED:
+        lead += 1
+    lead += lead_index(plain[lead:])
+    if lead >= len(plain):
+        return
+    name = command_name(plain[lead])
+    args = range(lead + 1, len(plain))
+    if name in SEARCHERS:
+        options = [plain[i] for i in args if plain[i].startswith("-")]
+        short = [a[1:] for a in options if not a.startswith("--")]
+        if (any(a.split("=", 1)[0] in PATTERN_LONG for a in options)
+                or any("e" in s or "f" in s for s in short)):
+            # The pattern comes from an option: only the word after -e is one.
+            chosen = [i + 1 for i in args if plain[i] in PATTERN_OPTS and i + 1 < len(plain)]
+        else:
+            chosen = [i for i in args if not plain[i].startswith("-")][:1]
+    elif name == "git" and "commit" in plain[lead + 1:]:
+        after = range(plain.index("commit", lead + 1) + 1, len(plain))
+        chosen = [i + 1 for i in after if MESSAGE_OPT.fullmatch(plain[i]) and i + 1 < len(plain)]
+        chosen += [i for i in after if MESSAGE_ATTACHED.fullmatch(plain[i])]
+    else:
+        return
+    for i in sorted(set(chosen)):
+        yield words[i][1], words[i][2]
+
+
+def without_data_words(cmd: str) -> str:
+    """cmd with each data word replaced by `_`. A `$(...)` or backtick substitution
+    inside one still runs, so its text is kept."""
+    if not DATA_HINT.search(cmd):
+        return cmd
+    out, kept = [], 0
+    for words in simple_commands(cmd):
+        for start, end in data_spans(words):
+            ran = "".join(f" $({inner})" for inner in quoted_substitutions(cmd[start:end]))
+            out += [cmd[kept:start], "_", ran]
+            kept = end
+    return "".join(out) + cmd[kept:]
+
+
+# --- systemctl show (text-based) ---------------------------------------------------
+# The rest of the simple command, as far as the hook can tell where it ends.
+SYSTEMCTL_SHOW = re.compile(r"""\bsystemctl\s+show\b([^\n;&|)`'"]*)""", re.I)
+SHOWN_PROPERTY = re.compile(r"(?<!\S)(?:-[pP]|--property)(?:=|[ \t]*)([\w,]+)")
+
+
+def systemctl_shows_environment(text: str) -> bool:
+    """`systemctl show`, unless it names the properties to print and none of them is
+    an Environment one: `systemctl show -p ActiveState,SubState nginx` is how a
+    unit's state is read."""
+    for m in SYSTEMCTL_SHOW.finditer(text):
+        names = [n for group in SHOWN_PROPERTY.findall(m.group(1)) for n in group.split(",")]
+        if not names or any("environment" in n.lower() for n in names):
+            return True
+    return False
+
+
 SECRET_FILE_REASON = (
     "This prints a file that holds secrets (.env, .dev.vars, a private key, .netrc, cloud "
     "credentials). List the names with `cut -d= -f1 .env`, read a template such as "
@@ -381,10 +489,11 @@ KUBECTL_REASON = (
 # (matcher(text) -> bool, deny reason): run on the raw and the shell-unquoted text.
 TEXT_RULES = [
     (
-        re.compile(r"\bsystemctl\s+show\b", re.I).search,
+        systemctl_shows_environment,
         "`systemctl show` dumps every unit property including Environment= values "
-        "that may carry API keys. Use `systemctl is-active`, `systemctl is-enabled`, "
-        "or `systemctl status --no-pager -n 0` (omits Environment) instead.",
+        "that may carry API keys. Name the properties needed (`systemctl show -p "
+        "ActiveState,SubState <unit>`), or use `systemctl is-active`, `systemctl "
+        "is-enabled`, or `systemctl status --no-pager -n 0` (omits Environment).",
     ),
     (
         reads_proc_environ,
@@ -429,9 +538,12 @@ TEXT_RULES = [
         "op-service-account` (no -w).",
     ),
     (
+        # ssh and env as words of their own: not `~/.ssh/config`, `--env-file`,
+        # `.env` or `env.sh`. `env <program>` runs the program and prints nothing.
         head_then_tail(
-            re.compile(r"\bssh\b", re.I),
-            re.compile(r"\b(?:printenv|env)\b(?!\s*[A-Z_]+=)", re.I),
+            re.compile(r"(?<![\w.-])ssh(?![\w./-])", re.I),
+            re.compile(r"(?<![\w.-])(?:printenv\b|env\b(?![.\-/])(?![ \t]+[A-Z_./~]))"
+                       r"(?!\s*[A-Z_]+=)", re.I),
             re.compile(r"[|;&]"),
         ),
         "Remote `printenv` or bare `env` over ssh lists the remote shell's "
@@ -474,17 +586,31 @@ def main() -> None:
             if isinstance(path, str) and is_secret_file(path):
                 deny(READ_REASON, PREFIX)
         allow()
-    cmd = bash_command(payload)
+    # A here-document that only writes a file holds text, not commands.
+    cmd = strip_file_heredocs(bash_command(payload))
     if not cmd:
         allow()
 
-    # Also match the shell-unquoted text, so quoting (`-o 'json'`,
-    # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
+    # The text rules read the command line without its data words. Also match the
+    # shell-unquoted text, so quoting (`-o 'json'`, `/proc/self/env"iron"`) can't
+    # hide a command from patterns written plain.
     texts = [cmd]
     try:
-        texts.append(" ".join(shlex.split(cmd)))
+        words = shlex.split(cmd)
     except ValueError:
-        pass  # unbalanced quotes: match the raw text only
+        # Unbalanced quotes: match the raw text only. Its words can't be told
+        # apart, so none is dropped.
+        words = None
+    else:
+        text = without_data_words(cmd)
+        if text != cmd:
+            texts = [text]
+            try:
+                words = shlex.split(text)
+            except ValueError:
+                words = None
+    if words is not None:
+        texts.append(" ".join(words))
 
     for matches, reason in TEXT_RULES:
         if any(matches(t) for t in texts):

@@ -387,5 +387,173 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
+# Text that names a command without running it, each kind with the plain dump next
+# to it that must still be denied: (allowed commands, [(denied command, mentions)]).
+TEXT_NOT_COMMANDS = {
+    "a here-document that only writes a file": (
+        [
+            "cat > runbook.md <<'EOF'\nsystemctl show nginx\ncat /proc/1/environ\n"
+            "ssh web1 env\nop read op://vault/item/field\nansible-vault view vault.yml\n"
+            "kubectl get secret db -o yaml\nps eww\ncat .env\nEOF",
+            "cat >> notes.md <<EOF\nNever run systemctl show on the gateway.\nEOF\nls",
+            "tee docs/secrets.md <<'EOF'\nop item get login --fields password\nEOF",
+            "cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
+            "git commit -F /tmp/msg.txt",
+        ],
+        [
+            ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
+            ("ssh web1 <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
+            ("cat <<'EOF' | sh\nansible-vault view vault.yml\nEOF", "ansible-vault view"),
+            ("sudo tee /etc/cron.d/x <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
+            ("cat > notes.md <<EOF\n$(op read op://vault/item/field)\nEOF", "op read"),
+            ("cat > notes.md <<'EOF'\ntext\nEOF\nsystemctl show nginx", "systemctl show"),
+            ("cat > notes.md <<'EOF' && cat .env\ntext\nEOF", "holds secrets"),
+            ("cat > copy.txt <<'EOF' < .env\ntext\nEOF", "holds secrets"),
+            # The file is named again, so the command line may run it.
+            ("cat > dump.sh <<'EOF'\nsystemctl show nginx\nEOF\nbash dump.sh", "systemctl show"),
+            ("cat > /tmp/d.sh <<'EOF'\ncat /proc/1/environ\nEOF\nchmod +x /tmp/d.sh; /tmp/d.sh",
+             "/proc/<pid>/environ"),
+            ("cat > msg.txt <<'EOF'\nansible-vault view vault.yml\nEOF\n"
+             "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
+        ],
+    ),
+    "the pattern a searcher is given": (
+        [
+            "grep -rn 'systemctl show' docs/",
+            "rg 'op read' -g '*.md'",
+            "grep -n \"ansible-vault view\" Makefile",
+            "sed -n '/ssh .* env/p' notes.md",
+            "git log --oneline | grep 'kubectl get secret db -o yaml'",
+            "grep -e 'op item get' -e 'op read' notes.md",
+            "grep -rn '/proc/self/environ' src/",
+            "if grep -q 'systemctl show' deploy.sh; then echo found; fi",
+            "jq '.[] | select(.cmd == \"systemctl show\")' log.json",
+        ],
+        [
+            ("grep -rn foo docs/; systemctl show nginx", "systemctl show"),
+            ("grep PATTERN /proc/1/environ", "/proc/<pid>/environ"),
+            ("grep -r '' /proc/1/environ", "/proc/<pid>/environ"),
+            ("grep -f patterns.txt /proc/self/environ", "/proc/<pid>/environ"),
+            ("grep -e KEY /proc/self/environ", "/proc/<pid>/environ"),
+            ("sed -n p /proc/1/environ", "/proc/<pid>/environ"),
+            ("grep \"$(op read op://vault/item/field)\" notes.md", "op read"),
+            ("grep \"`op read op://vault/item/field`\" notes.md", "op read"),
+            ("grep foo <(systemctl show nginx)", "systemctl show"),
+            ("grep foo notes.md && op read op://vault/item/field", "op read"),
+            ("grep foo notes.md | ssh web1 env", "printenv"),
+            ("echo 'systemctl show nginx' | sh", "systemctl show"),
+            ("ssh web1 \"grep foo notes.md; systemctl show nginx\"", "systemctl show"),
+        ],
+    ),
+    "the message of a git commit": (
+        [
+            "git commit -m 'Stop using systemctl show in the health check'",
+            "git commit -am \"Document op read and ansible-vault view\"",
+            "git commit --message='ssh web1 env was the leak'",
+            "git -C repo commit -m 'no more cat /proc/1/environ' -m 'or kubectl get secret db -o yaml'",
+            "git add -A && git commit -m\"drop systemctl show\"",
+            "git commit -m \"$(cat <<'EOF'\nDrop systemctl show\n\nIt printed Environment.\nEOF\n)\"",
+        ],
+        [
+            ("git commit -m \"$(systemctl show nginx)\"", "systemctl show"),
+            ("git commit -m \"`op read op://vault/item/field`\"", "op read"),
+            ("git commit -m msg && systemctl show nginx", "systemctl show"),
+            ("git commit -m 'msg'; ssh web1 env", "printenv"),
+            ("git commit -F /proc/self/environ", "/proc/<pid>/environ"),
+            ("git log -m 'x' && ansible-vault view vault.yml", "ansible-vault view"),
+            ("echo commit -m; systemctl show nginx", "systemctl show"),
+        ],
+    ),
+    "systemctl show naming the properties it prints": (
+        [
+            "systemctl show -p ActiveState nginx",
+            "systemctl show nginx --property=ActiveState,SubState",
+            "systemctl show -P MainPID nginx",
+            "sudo systemctl show nginx -p LoadState -p UnitFileState",
+            "systemctl show --property MainPID nginx | cut -d= -f2",
+            "ssh web1 'systemctl show -p ActiveState --value nginx'",
+            "ssh web1 'systemctl show -p ActiveState nginx; uptime'",
+        ],
+        [
+            ("systemctl show -p Environment nginx", "systemctl show"),
+            ("systemctl show -P Environment nginx", "systemctl show"),
+            ("systemctl show -pEnvironment nginx", "systemctl show"),
+            ("systemctl show -p ActiveState,Environment nginx", "systemctl show"),
+            ("systemctl show nginx -p ActiveState -p EnvironmentFiles", "systemctl show"),
+            ("systemctl show --property=environment nginx", "systemctl show"),
+            ("systemctl show -p \"$PROP\" nginx", "systemctl show"),
+            ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
+            ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
+            # A -p that belongs to another command says nothing about this one.
+            ("ssh web1 'systemctl show nginx' -p 2222", "systemctl show"),
+            ("echo \"$(systemctl show nginx)\" -p x", "systemctl show"),
+            ("systemctl show nginx | grep -p ActiveState", "systemctl show"),
+        ],
+    ),
+    "ssh and env as parts of other words": (
+        [
+            "ssh web1 docker compose --env-file prod.env up -d",
+            "ssh web1 /usr/bin/env python3 /opt/app/run.py",
+            "ssh web1 env python3 /opt/app/run.py",
+            "ssh web1 'test -f /opt/app/env.sh && echo yes'",
+            "ssh web1 ls /opt/app/env/bin",
+            "ssh web1 'chmod 600 /opt/app/.env'",
+            "cat ~/.ssh/config | grep -i env",
+            "ls ~/.ssh/ ; env | grep PATH",
+            "ssh-keygen -lf key.pub; env | grep SSH_AUTH_SOCK",
+        ],
+        [
+            ("ssh web1 env", "printenv"),
+            ("ssh web1 /usr/bin/env", "printenv"),
+            ("/usr/bin/ssh web1 env", "printenv"),
+            ("ssh web1 \"env\"", "printenv"),
+            ("ssh web1 env -0", "printenv"),
+            ("ssh web1 env > remote-env.txt", "printenv"),
+            ("ssh web1 env 2>&1", "printenv"),
+            ("ssh web1 env\nls", "printenv"),
+            ("ssh web1 printenv", "printenv"),
+            ("ssh web1 'sudo printenv DB_PASSWORD'", "printenv"),
+            ("ssh -i ~/.ssh/id_ed25519.pub web1 env", "printenv"),
+        ],
+    ),
+}
+
+
+class TextThatRunsNothingTest(unittest.TestCase):
+    def test_text_is_allowed_and_the_dump_next_to_it_is_denied(self):
+        for kind, (allowed, denied) in TEXT_NOT_COMMANDS.items():
+            for command in allowed:
+                with self.subTest(kind=kind, command=command):
+                    res = run_hook(HOOK, bash_payload(command))
+                    self.assertTrue(res.allowed, res.stdout + res.stderr)
+            for command, mentions in denied:
+                with self.subTest(kind=kind, command=command):
+                    res = run_hook(HOOK, bash_payload(command))
+                    self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                    self.assertTrue(res.reason.startswith(PREFIX), res.reason)
+                    self.assertIn(mentions, res.reason)
+
+    def test_unbalanced_quotes_drop_no_words(self):
+        res = run_hook(HOOK, bash_payload("grep 'it's' notes.md; systemctl show nginx"))
+        self.assertTrue(res.denied, res.stdout + res.stderr)
+        res = run_hook(HOOK, bash_payload("git commit -m 'isn't; systemctl show nginx"))
+        self.assertTrue(res.denied, res.stdout + res.stderr)
+
+    def test_dropping_words_stays_linear_on_long_commands(self):
+        for label, command in (
+            ("patterns", "grep " + "'a b' " * 40000),
+            ("messages", "git commit " + "-m x " * 40000),
+            ("open quotes", "grep " + '"a ' * 40000),
+            ("substitutions", "sed " + '"$(a)" ' * 20000),
+            ("commands", "grep a b; " * 40000),
+            ("here-documents", "cat > f <<'A'\nx\nA\n" * 20000),
+        ):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
+
 if __name__ == "__main__":
     unittest.main()
