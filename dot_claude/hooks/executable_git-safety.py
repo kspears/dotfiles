@@ -475,6 +475,19 @@ def in_sequence(argv) -> bool:
                for joint in (argv.before, argv.after))
 
 
+def state_steps(argvs) -> list:
+    """What the commands among argvs do to the directory and the branch, as
+    track_shell_state() and track_branch_switch() will read them."""
+    steps = []
+    for argv in argvs:
+        sub, _, sub_args, _ = parse_git(argv)
+        if command_name(argv[0]) in ("cd", "pushd"):
+            steps.append(("cd", *argv[1:2]))
+        elif sub in ("switch", "checkout"):
+            steps.append((sub, *(a for a in sub_args if not REDIRECTION.fullmatch(a))))
+    return steps
+
+
 def followable(cmd: str) -> bool:
     """True if the directory and branch each command of cmd runs in can be read off
     it: a plain run of commands, where every `cd` and `pushd` names its directory
@@ -482,15 +495,20 @@ def followable(cmd: str) -> bool:
     anything the hook would have to run a shell to follow: a subshell or
     substitution, `if`, a loop or `{ }`, a here-document (its body may be another
     shell's commands), `cd -`, `popd`, `cd "$DIR"`, and a `cd` or switch behind `||`
-    or in a pipeline."""
+    or in a pipeline. After a `cd` or switch that runs only if the command before
+    it succeeds (`a && cd x`), the rest of the line has to hang on it with `&&` too:
+    past a `;` the next command runs wherever the line is by then. And the plain
+    split below has to find the same steps as this quote-aware one, since it is the
+    one that follows them: it also sees a `cd` inside quoted text."""
     try:
         argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
     except ValueError:
         return False
+    chained = False
     for argv in argvs:
         if argv.heredoc or set(argv.before + argv.after) & set("()`"):
             return False
-        if argv[0] in RESERVED:
+        if argv[0] in RESERVED or (chained and argv.before.replace("\n", "") != "&&"):
             return False
         name, args = command_name(argv[0]), argv[1:]
         if name in ("cd", "pushd", "popd"):
@@ -503,7 +521,11 @@ def followable(cmd: str) -> bool:
         elif parse_git(argv)[0] in ("switch", "checkout"):
             if "-" in argv or not in_sequence(argv):
                 return False
-    return True
+        else:
+            continue
+        chained = chained or "&&" in argv.before
+    plain = [tokens for tokens in map(tokenize, split_segments(cmd)) if tokens]
+    return state_steps(argvs) == state_steps(plain)
 
 
 def reset_shell_state(cwd: str, aliases: bool = True):

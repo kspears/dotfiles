@@ -720,10 +720,25 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             f"if true; then cd {self.feature}; fi; git commit -m 'msg'",
             f"cd {self.feature} || true; git commit -m 'msg'",
             f"cd {self.feature}/missing; git commit -m 'msg'",
+            # The cd runs only if the command before it succeeds; the commit runs anyway.
+            f"test -f flag && cd {self.feature}; git commit -m 'msg'",
+            f"test -f flag && cd {self.feature} && ls\ngit commit -m 'msg'",
+            "test -f flag && git switch -c feat/y; git commit -m 'msg'",
+            # Quoted text that only looks like a cd or a switch.
+            f'echo "; cd {self.feature} ;"; git commit -m msg',
+            'echo "; git switch -c feat/y ;"; git commit -m msg',
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
+        # A conditional cd is followed while the line hangs on it with `&&`.
+        for command in (
+            f"test -d . && cd {self.feature} && git add . && git commit -m 'msg'",
+            f"git fetch && git switch -c feat/y &&\n  git commit -m 'msg'",
+            f"ls; cd {self.feature}; git status | head; git commit -m 'msg'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowedBothWays(command, cwd=self.main)
         # And where the hook can't follow, it does not deny more than it did either.
         for command in (
             f"(cd {self.main} && git status); git commit -m 'msg'",
@@ -959,6 +974,8 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             f"(echo hi && cd {self.feature} && ls); rm -rf node_modules",
             f"cd {self.feature} || true; rm -rf node_modules",
             f"cd {self.feature} | cat; rm -rf node_modules",
+            f"test -f flag && cd {self.feature}; rm -rf node_modules",
+            f'echo "; cd {self.feature} ;"; rm -rf node_modules',
         )
         here = (
             f"if true; then cd {self.loose}; rm -rf node_modules; fi",
