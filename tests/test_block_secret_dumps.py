@@ -422,14 +422,18 @@ TEXT_NOT_COMMANDS = {
             "grep -rn 'systemctl show' docs/",
             "rg 'op read' -g '*.md'",
             "grep -n \"ansible-vault view\" Makefile",
-            "sed -n '/ssh .* env/p' notes.md",
             "git log --oneline | grep 'kubectl get secret db -o yaml'",
             "grep -e 'op item get' -e 'op read' notes.md",
             "grep -rn '/proc/self/environ' src/",
             "if grep -q 'systemctl show' deploy.sh; then echo found; fi",
-            "jq '.[] | select(.cmd == \"systemctl show\")' log.json",
+            "grep -- 'systemctl show' notes.md",
         ],
         [
+            # After `--` the first word is the pattern, so the next one is the file.
+            ("grep -- -x /proc/self/environ", "/proc/<pid>/environ"),
+            # A sed script or jq filter can name a file to read, so it is not a pattern.
+            ("sed -n '1r /proc/self/environ' notes.txt", "/proc/<pid>/environ"),
+            ("jq '.[] | select(.cmd == \"systemctl show\")' log.json", "systemctl show"),
             ("grep -rn foo docs/; systemctl show nginx", "systemctl show"),
             ("grep PATTERN /proc/1/environ", "/proc/<pid>/environ"),
             ("grep -r '' /proc/1/environ", "/proc/<pid>/environ"),
@@ -457,6 +461,9 @@ TEXT_NOT_COMMANDS = {
         [
             ("git commit -m \"$(systemctl show nginx)\"", "systemctl show"),
             ("git commit -m \"`op read op://vault/item/field`\"", "op read"),
+            # The shell runs what an unquoted here-document holds.
+            ("git commit -m \"$(cat <<EOF\nkey $(op read op://vault/item/field)\nEOF\n)\"",
+             "op read"),
             ("git commit -m msg && systemctl show nginx", "systemctl show"),
             ("git commit -m 'msg'; ssh web1 env", "printenv"),
             ("git commit -F /proc/self/environ", "/proc/<pid>/environ"),
@@ -482,6 +489,9 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show nginx -p ActiveState -p EnvironmentFiles", "systemctl show"),
             ("systemctl show --property=environment nginx", "systemctl show"),
             ("systemctl show -p \"$PROP\" nginx", "systemctl show"),
+            ("systemctl show nginx -p ActiveState -p \"$PROP\"", "systemctl show"),
+            ("ssh web1 'systemctl show nginx -p ActiveState -p \"Environment\"'",
+             "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
             # A -p that belongs to another command says nothing about this one.

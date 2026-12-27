@@ -367,8 +367,9 @@ def redirects_secret_file(text: str) -> bool:
 # --- words that are only ever data ----------------------------------------------
 # The text rules read the whole command line, so they also fire on text that names a
 # command without running it. Two kinds of word are plain data and are taken out
-# first: the pattern or script a searcher is given (`grep 'systemctl show' notes.md`)
-# and the message of a `git commit`.
+# first: the pattern a text search is given (`grep 'systemctl show' notes.md`) and
+# the message of a `git commit`. A `sed` script or `jq` filter is not one: it can
+# name a file to read (`sed 1r FILE`) or the environment (`jq env`).
 #
 # One redirection, shell word (quoted parts included), or character that ends a
 # simple command.
@@ -376,10 +377,14 @@ SHELL_TOKEN = re.compile(
     r"""(?P<redirect>\d*(?:&>>?|>>?&?|<&?)\d*-?)"""
     r"""|(?P<word>(?:[^\s;&|()<>`'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)"""
     r"""|(?P<end>[;&|()`\n])""", re.S)
-DATA_HINT = re.compile(r"\b(?:e?grep|fgrep|rg|ag|sed|jq|commit)\b")
+DATA_HINT = re.compile(r"\b(?:e?grep|fgrep|rg|ag|commit)\b")
+TEXT_SEARCHERS = SEARCHERS - {"sed", "jq"}
 PATTERN_OPTS = {"-e", "--regexp", "--expression"}
 MESSAGE_OPT = re.compile(r"--message|-[a-zA-Z]*m")
 MESSAGE_ATTACHED = re.compile(r"--message=.*|-[a-zA-Z]*m.+", re.S)
+# A here-document whose delimiter is not quoted: the shell runs the `$(...)` in its
+# body, which quoted_substitutions() does not look for.
+EXPANDED_HEREDOC = re.compile(r"<<-?[ \t]*[A-Za-z_]")
 
 
 def simple_commands(cmd: str):
@@ -414,24 +419,28 @@ def unquoted(word: str) -> str:
 
 
 def data_spans(words):
-    """(start, end) of the words of one simple command that are data: a searcher's
-    pattern, or a `git commit` message."""
+    """(start, end) of the words of one simple command that are data: a text
+    search's pattern, or a `git commit` message."""
     plain = [unquoted(w) for w, _, _ in words]
     lead = command_index(plain)
     if lead >= len(plain):
         return
     name = command_name(plain[lead])
     args = range(lead + 1, len(plain))
-    if name in SEARCHERS:
+    if name in TEXT_SEARCHERS:
         if pattern_from_option(plain[lead + 1:]):
             # The pattern comes from an option: only the word after -e is one.
             chosen = [i for i in args if plain[i - 1] in PATTERN_OPTS]
         else:
-            chosen = [i for i in args if not plain[i].startswith("-")][:1]
+            # The first operand; after `--` that is the next word, dash or not.
+            options_end = plain.index("--", lead + 1) if "--" in plain[lead + 1:] else len(plain)
+            chosen = ([i for i in range(lead + 1, options_end) if not plain[i].startswith("-")]
+                      or [i for i in (options_end + 1,) if i < len(plain)])[:1]
     elif name == "git" and "commit" in plain[lead + 1:]:
         after = range(plain.index("commit", lead + 1) + 1, len(plain))
-        chosen = [i for i in after if MESSAGE_OPT.fullmatch(plain[i - 1])
-                  or MESSAGE_ATTACHED.fullmatch(plain[i])]
+        chosen = [i for i in after if (MESSAGE_OPT.fullmatch(plain[i - 1])
+                                       or MESSAGE_ATTACHED.fullmatch(plain[i]))
+                  and not EXPANDED_HEREDOC.search(words[i][0])]
     else:
         return
     for i in chosen:
@@ -455,16 +464,18 @@ def without_data_words(cmd: str) -> str:
 # --- systemctl show (text-based) ---------------------------------------------------
 # The rest of the simple command, as far as the hook can tell where it ends.
 SYSTEMCTL_SHOW = re.compile(r"""\bsystemctl\s+show\b([^\n;&|)`'"]*)""", re.I)
-SHOWN_PROPERTY = re.compile(r"(?<!\S)(?:-[pP]|--property)(?:=|[ \t]*)([\w,]+)")
+SHOWN_PROPERTY = re.compile(r"(?<!\S)(?:-[pP]|--property)(?:=|[ \t]*)(\S*)")
 
 
 def systemctl_shows_environment(text: str) -> bool:
     """`systemctl show`, unless it names the properties to print and none of them is
     an Environment one: `systemctl show -p ActiveState,SubState nginx` is how a
-    unit's state is read."""
+    unit's state is read. A property list the hook can't read, because it is quoted
+    or a variable (`-p "$PROPS"`), counts as one that may name it."""
     for m in SYSTEMCTL_SHOW.finditer(text):
-        names = [n for group in SHOWN_PROPERTY.findall(m.group(1)) for n in group.split(",")]
-        if not names or any("environment" in n.lower() for n in names):
+        named = SHOWN_PROPERTY.findall(m.group(1))
+        if not named or any(not re.fullmatch(r"[\w,]+", names)
+                            or "environment" in names.lower() for names in named):
             return True
     return False
 
