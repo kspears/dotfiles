@@ -462,11 +462,9 @@ def without_data_words(cmd: str) -> str:
 
 
 # --- systemctl show (text-based) ---------------------------------------------------
-# The rest of the simple command, as far as the hook can tell where it ends.
-# The words after `systemctl show`, to the end of the command: through a line
-# continuation and the `&` of a redirection (`2>&1`, `&>file`).
-SYSTEMCTL_SHOW = re.compile(
-    r"\bsystemctl\s+show\b((?:\\\n|[^\n;&|)`]|(?<=>)&|&(?=>))*)", re.I)
+# The words after `systemctl show`, to the end of the command: through the `&` of a
+# redirection (`2>&1`, `&>file`). Line continuations are joined before it is used.
+SYSTEMCTL_SHOW = re.compile(r"\bsystemctl\s+show\b((?:[^\n;&|)`]|(?<=>)&|&(?=>))*)", re.I)
 # Options that take no value and choose no property.
 SYSTEMCTL_PLAIN_OPTIONS = {"--no-pager", "--value", "--user", "--system", "--full",
                            "-l", "--all", "-a", "-q", "--quiet"}
@@ -482,6 +480,7 @@ def systemctl_shows_environment(text: str) -> bool:
     The command ends where the quoted string it stands in ends
     (`ssh host 'systemctl show unit' -p 22`); quotes inside it only wrap its words
     (`ssh host "systemctl show -p ActiveState 'unit' -p Environment"`)."""
+    text = text.replace("\\\n", " ")
     quote, pos = "", 0  # the quote that is open at pos
     for m in SYSTEMCTL_SHOW.finditer(text):
         for q in QUOTE_OR_ESCAPE.finditer(text, pos, m.start()):
@@ -496,6 +495,11 @@ def systemctl_shows_environment(text: str) -> bool:
         readings = {m.group(1), m.group(1).partition(quote)[0] if quote else m.group(1)}
         if not all(names_safe_properties(args) for args in readings):
             return True
+        # Where the words stop short of the line's end (a substitution, a `;` inside
+        # a quoted name), a selector may follow that the reading above did not see.
+        line_end = text.find("\n", m.end())
+        if "environment" in text[m.end():len(text) if line_end < 0 else line_end].lower():
+            return True
     return False
 
 
@@ -503,7 +507,7 @@ def names_safe_properties(args: str) -> bool:
     """True if these words after `systemctl show` name the properties to print, none
     is an Environment one, and every option among them is one the hook knows: a
     clustered or shortened option (`-ap`, `--prop`) may name a property unseen."""
-    words = iter(args.replace("\\\n", " ").replace("'", "").replace('"', "").split())
+    words = iter(args.replace("'", "").replace('"', "").split())
     named = []
     for word in words:
         if word in ("-p", "-P", "--property"):

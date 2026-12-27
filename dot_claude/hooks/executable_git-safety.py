@@ -442,6 +442,34 @@ def check_force_push(flags, push_args):
             return gate(f"the '+' refspec {arg!r} makes this a force-push of that ref.")
 
 
+def misreadable_comment(cmd: str) -> bool:
+    """True if cmd holds a comment with a quote character or a backslash in it. The
+    hook's splitters do not know comments: to them the apostrophe of `# don't` opens
+    a string that runs to the next quote, and whatever stands between (a `&`, a
+    subshell) is hidden. Walks the quoting the way a shell does, so `"fix #12"` is
+    text and not a comment."""
+    quote, i, n = "", 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+            end = cmd.find("\n", i)
+            end = n if end < 0 else end
+            if set(cmd[i:end]) & set("'\"`\\"):
+                return True
+            i = end
+        i += 1
+    return False
+
+
 def followable(cmd: str, start: str):
     """The directory every command of cmd runs in, or None if the hook can't tell.
 
@@ -450,14 +478,15 @@ def followable(cmd: str, start: str):
       - nothing on the line moves the directory or the branch: no STATE_WORD
         anywhere in its text, quoted or not. Every command runs in `start`;
       - the line begins with the one `cd` it follows (HEAD_CD: an absolute path of
-        plain characters, to a directory that is there, joined to the rest by `&&`,
-        `;` or a newline) and holds no other STATE_WORD. Every later command runs
-        in that directory.
+        plain characters with no `..`, to a directory that is there, joined to the
+        rest by `&&`, `;` or a newline) and holds no other STATE_WORD. Every later
+        command runs in that directory.
 
     Either way the line has to be a plain run of commands: joined by `&&`, `;`,
     newlines, pipes and `||` only (JOINTS), with no here-document, whose body may be
-    another shell's commands, no `if`, loop, `{ }` or function (BLOCK_WORDS), and no
-    git command that names another repository (OTHER_REPOSITORY).
+    another shell's commands, no `if`, loop, `{ }` or function (BLOCK_WORDS), no
+    git command that names another repository (OTHER_REPOSITORY), and no comment
+    the splitters may misread (misreadable_comment).
 
     A line with `git switch` or `git checkout` on it is never followed: the hook
     does not guess which branch a later commit lands on.
@@ -466,8 +495,13 @@ def followable(cmd: str, start: str):
     head = HEAD_CD.match(cmd)
     if words and (words != ["cd"] or not head):
         return None
-    directory = os.path.normpath(head.group(1)) if words else start
-    if words and not os.path.isdir(directory):
+    directory = head.group(1) if words else start
+    # The path as typed has to be there and open: `cd /a/gone/../b` fails in a shell.
+    # And no `..`, which a shell resolves by name and the file system through a link.
+    if words and (".." in directory.split("/") or not os.path.isdir(directory)
+                  or not os.access(directory, os.X_OK)):
+        return None
+    if misreadable_comment(cmd):
         return None
     try:
         argvs = [argv for argv in command_argvs(cmd, fallback=False) if not argv.nested]
@@ -840,12 +874,16 @@ def rm_targets(args):
 
 @functools.lru_cache(maxsize=None)
 def is_ignored(real: str) -> bool:
-    """True if the repository around the real path ignores it and tracks nothing in
-    it: a file added with `git add -f` may hold edits no build brings back. Cached:
-    both passes over the command line ask."""
-    parent = os.path.dirname(real)
+    """True if the repository around the real path ignores it and git tracks nothing
+    in it: a file added with `git add -f` may hold edits no build brings back. The
+    tracked files are asked for by name without regard to capitalization, since a
+    disk may not tell `Dist` from `dist`, and from inside the directory, where one
+    that is a repository of its own answers for itself. Cached: both passes over
+    the command line ask."""
+    parent, name = os.path.split(real)
     return (run_git(parent, "check-ignore", "-q", "--", real) is not None
-            and run_git(parent, "ls-files", "--", real) == "")
+            and run_git(parent, "ls-files", "--", f":(icase){name}") == ""
+            and run_git(real, "ls-files") == "")
 
 
 def only_regenerable(targets) -> bool:

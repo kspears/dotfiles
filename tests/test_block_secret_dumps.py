@@ -482,6 +482,8 @@ TEXT_NOT_COMMANDS = {
             "ssh web1 'systemctl show -p ActiveState nginx; uptime'",
             "systemctl show -p ActiveState 'nginx.service'",
             "systemctl show -p ActiveState nginx 2>&1",
+            "systemctl show -p Id \"$(hostname)\"",
+            "systemctl show -p ActiveState nginx\ngrep Environment notes.md",
             "systemctl show --no-pager -pActiveState \\\n  -p SubState nginx 2>/dev/null",
             "# don't restart\nsystemctl show -p ActiveState 'web'",
             "ssh web1 \"systemctl show -p ActiveState 'nginx.service'\" -p 2222",
@@ -515,6 +517,13 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show -p ActiveState &>/dev/null -p Environment web", "systemctl show"),
             ("systemctl show -p ActiveState web \\\n  -p Environment", "systemctl show"),
             ("systemctl show web -pEnvironment", "systemctl show"),
+            # The words stop at a substitution or a `;` in a quoted name; a selector
+            # after it is still on the line.
+            ("systemctl show -p ActiveState $(hostname) -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState \"$(hostname)\" -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState `hostname` -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState 'a;b' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState $(hostname) \\\n  -p Environment", "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
             # A -p that belongs to another command says nothing about this one.

@@ -740,6 +740,19 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
 
+    def test_a_cd_to_a_directory_that_cannot_be_entered_is_not_followed(self):
+        shut = os.path.join(self.tmp, "shut")
+        os.makedirs(shut)
+        os.chmod(shut, 0)
+        try:
+            # The shell's cd fails and the commit lands in `main`.
+            self.assertDenied(f"cd {shut}; git commit -m 'msg'", cwd=self.main,
+                              mentions="'main'")
+            self.assertDenied(f"cd {shut}\ngit commit -m 'msg'", cwd=self.main,
+                              mentions="'main'", ask=True)
+        finally:
+            os.chmod(shut, 0o700)
+
     def test_a_cd_the_hook_cannot_follow_is_judged_from_the_start(self):
         os.makedirs(os.path.join(self.feature, "sub"))
         os.symlink(os.path.join(self.feature, "sub"), os.path.join(self.main, "link"))
@@ -758,6 +771,15 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             'cd "~/elsewhere"\ngit commit -m msg',
             # Two comments with apostrophes hide the second cd from a quote-aware split.
             f"cd {self.feature}\ntrue # don't\ncd {self.main} # it's\ngit commit -m msg",
+            # ... or a `&`, which leaves bash in the directory the line started in.
+            f"cd {self.feature} &&\n  # don't block the shell\n  npm run dev &\n"
+            "git commit -m msg\n# it's done",
+            f"cd {self.feature} && npm run dev & # 5\" wide\ngit commit -m msg\n# 6\" tall",
+            # A path through a directory that is not there: the shell's cd fails.
+            f"cd {self.main}/gone/../../{os.path.basename(self.feature)}; git commit -m msg",
+            f"cd {self.feature}/gone/..\ngit commit -m msg",
+            # `..` at all: a shell resolves it by name, the file system through a link.
+            f"cd {self.main}/link/..; git commit -m msg",
             # Only the one absolute cd at the head of a line is followed: not a
             # relative one, a quoted one, a later one, or one after a comment line.
             f"cd ../{os.path.basename(self.feature)} && git commit -m 'msg'",
@@ -804,6 +826,9 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
             f"cd {self.feature}\ngit add .\ngit commit -m 'msg'",
             f"cd {self.feature}; git status | head; git commit -m 'msg'",
             f"cd {self.feature} && git commit -m 'Fix the widget' 2>&1 | tail -3",
+            # A `#` inside a quoted message is text, and a plain comment is no trouble.
+            f"cd {self.feature} && git commit -m \"Fix #12, don't retry\"",
+            f"cd {self.feature} && git add .  # stage everything\ngit commit -m 'msg'",
             f"  cd {self.feature} && git diff --quiet || git commit -m 'msg'",
         ):
             with self.subTest(command=command):
@@ -1056,6 +1081,8 @@ class RegenerableDeleteTest(GitSafetyTestCase):
             # Two comments with apostrophes hide the second cd from a quote-aware split.
             f"cd {self.feature}\ntrue # don't\ncd {self.loose} # it's\nrm -rf node_modules",
             f"cd {self.feature} && cd {self.loose} && rm -rf node_modules",
+            f"cd {self.feature}/gone/..; rm -rf node_modules",
+            f"cd {self.feature} &&\n  # don't wait\n  npm ci &\nrm -rf node_modules\n# it's stale",
         )
         here = (
             # Only the one absolute cd at the head of a line is followed.
@@ -1095,6 +1122,31 @@ class RegenerableDeleteTest(GitSafetyTestCase):
         git(self.feature, "add", "-f", "node_modules/pkg/patched.js")
         self.assertDenied("rm -rf node_modules", mentions="rm -rf")
         self.assertAsked("rm -rf web/../node_modules", mentions="rm -rf")
+
+    def test_tracked_file_under_another_capitalization_still_blocks(self):
+        # `dist` is on disk; the index knows its file as `Dist/kept.txt`.
+        write(self.feature, ".gitignore", "dist\ntarget\n")
+        write(self.feature, "dist/kept.txt", "x\n")
+        git(self.feature, "add", "-f", "dist/kept.txt")
+        git(self.feature, "mv", "-f", "dist/kept.txt", "Dist/kept.txt")
+        # `Target` is on disk and in the index; the command names it `target`.
+        write(self.feature, "Target/kept.txt", "x\n")
+        git(self.feature, "add", "-f", "Target/kept.txt")
+        if not os.path.isdir(os.path.join(self.feature, "target")):
+            self.skipTest("the disk tells Target from target")
+        for command in ("rm -rf dist", "rm -rf target"):
+            self.assertDenied(command, mentions="rm -rf")
+            self.assertAsked(command, mentions="rm -rf")
+
+    def test_directory_that_is_a_repository_of_its_own_still_blocks(self):
+        # The repository around it ignores `target` and tracks nothing in it, but
+        # the one inside has files of its own.
+        inner = make_repo(self.feature, "target")
+        self.assertAllowed("rm -rf target")
+        write(inner, "notes.md", "x\n")
+        git(inner, "add", "notes.md")
+        self.assertDenied("rm -rf target", mentions="rm -rf")
+        self.assertAsked("rm -rf target", mentions="rm -rf")
 
 
 class AskModeTest(GitSafetyTestCase):
