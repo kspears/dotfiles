@@ -58,6 +58,9 @@ GO_AHEAD_MAX = 40
 REVIEW = re.compile(r"review|adversar|verifier|\bverify\b|\bblind\b", re.I)
 HOOK_ERROR = re.compile(r"\s*PreToolUse:(\S+) hook error: (?:blocked by ([\w -]+?): )?(.*)", re.S)
 COMMIT = re.compile(r"\bgit\b[^\n;&|]*\bcommit\b")
+# Replay outcomes that are not a decision, and those that are not a block.
+UNJUDGED = {"error", "timeout"}
+NO_BLOCK = UNJUDGED | {"allow"}
 
 # (text in a hook's reason, the rule's name), first match wins.
 RULES = (
@@ -273,8 +276,9 @@ def print_tally(label, tally):
 
 
 def outside_repositories(path: str) -> str:
-    """path, absolute, or exit: a dump may hold secrets and must never be committed."""
-    path = os.path.abspath(path)
+    """path, absolute and with links followed, or exit: a dump may hold secrets and
+    must never be committed."""
+    path = os.path.realpath(path)
     directory = os.path.dirname(path)
     if not os.path.isdir(directory):
         sys.exit(f"cannot write {path}: {directory} is not a directory")
@@ -287,7 +291,11 @@ def outside_repositories(path: str) -> str:
 
 
 def write_private(path: str, rows) -> None:
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+    """Write rows to path, readable by its owner only, also when the file was there
+    already with a wider mode. A link at path is refused, not followed."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        os.fchmod(fd, 0o600)
         for row in rows:
             fh.write(json.dumps(row) + "\n")
 
@@ -392,9 +400,12 @@ def replay(args) -> None:
         for (before, after), n in sorted(moves.items(), key=lambda kv: (kv[0][0], -kv[1])):
             mark = "  " if before == after else "* "
             print(f"{mark}{n:6,}  {before}  ->  {after}")
-        new_blocks = sum(n for (b, a), n in moves.items() if b == "allow" and a != "allow")
-        lost = sum(n for (b, a), n in moves.items() if b != "allow" and a == "allow")
-        print(f"new blocks: {new_blocks:,}; lost blocks: {lost:,}")
+        # A hook that crashed or timed out gave no decision: neither a block nor a pass.
+        new_blocks = sum(n for (b, a), n in moves.items() if b == "allow" and a not in NO_BLOCK)
+        lost = sum(n for (b, a), n in moves.items() if b not in NO_BLOCK and a == "allow")
+        unjudged = sum(n for pair, n in moves.items() if UNJUDGED & set(pair))
+        print(f"new blocks: {new_blocks:,}; lost blocks: {lost:,}; "
+              f"not judged (hook error or timeout): {unjudged:,}")
         changed += [{**row, "hook": name, "column": title, "old": r[old], "new": r[new]}
                     for row, r in zip(rows, results) if r[old] != r[new]]
     if out:

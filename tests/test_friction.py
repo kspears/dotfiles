@@ -108,16 +108,29 @@ class FrictionTest(unittest.TestCase):
         ])
         self.assertTrue(all(r["cwd"] == "/work/project" and r["main"] for r in rows))
 
+    def test_dump_over_a_readable_file_becomes_private(self):
+        with open(self.dump, "w") as fh:
+            fh.write("old\n")
+        os.chmod(self.dump, 0o644)
+        res = run("--root", self.root, "--days", "1", "--dump", self.dump)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dump).st_mode), 0o600)
+
     def test_dump_inside_a_repository_is_refused(self):
-        for inside, message in (
-            (os.path.join(REPO, "tests", "dump.jsonl"), "inside the git repository"),
-            (os.path.join(REPO, "tests", "no-such-folder", "dump.jsonl"), "is not a directory"),
+        link = os.path.join(self.tmp, "link.jsonl")
+        os.symlink(os.path.join(REPO, "tests", "dump.jsonl"), link)
+        for path, inside, message in (
+            (os.path.join(REPO, "tests", "dump.jsonl"), None, "inside the git repository"),
+            (os.path.join(REPO, "tests", "no-such-folder", "dump.jsonl"), None,
+             "is not a directory"),
+            # A link outside the repository that points into it.
+            (link, os.path.join(REPO, "tests", "dump.jsonl"), "inside the git repository"),
         ):
-            with self.subTest(inside=inside):
-                res = run("--root", self.root, "--days", "1", "--dump", inside)
+            with self.subTest(path=path):
+                res = run("--root", self.root, "--days", "1", "--dump", path)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(message, res.stderr)
-                self.assertFalse(os.path.exists(inside))
+                self.assertFalse(os.path.exists(inside or path))
                 self.assertNotIn("rm -rf", res.stdout + res.stderr)
 
     def test_empty_root_is_an_error(self):
@@ -133,6 +146,7 @@ class FrictionTest(unittest.TestCase):
         self.assertIn("3 distinct commands", res.stdout)
         self.assertIn("== git-safety.py: HEAD -> working tree --ask", res.stdout)
         self.assertIn("ask: git reset --hard", res.stdout)
+        self.assertIn("not judged (hook error or timeout): 0", res.stdout)
         self.assertNotIn("build/tmp", res.stdout)
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
 
