@@ -92,9 +92,10 @@ _PUNCT = ";&|()<>`\n"
 _REDIRECT = set("<>&|")
 # Commands whose quoted arguments are themselves shell commands.
 _RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch"}
-# Commands that run the command given after them: `sudo bash -c ...`, `env A=1 ps e`.
+# Commands that run the command given after them: `sudo bash -c ...`, `env A=1 ps e`,
+# `ssh host ps e`.
 WRAPPERS = {"sudo", "doas", "env", "nohup", "nice", "time", "timeout", "xargs", "exec",
-            "command", "stdbuf", "ionice", "watch"}
+            "command", "stdbuf", "ionice", "watch", "ssh"}
 # Words that can come before a command: `then cat .env`, `{ cat .env; }`. (`time` is
 # a wrapper, which a scan past WRAPPERS already covers, options and all.)
 RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
@@ -112,6 +113,15 @@ def lead_index(argv) -> int:
     """Index of the command word: the first word that isn't a VAR=value prefix
     (len(argv) when there is none)."""
     return next((i for i, w in enumerate(argv) if not _ASSIGNMENT.match(w)), len(argv))
+
+
+def command_index(argv) -> int:
+    """lead_index() that also skips the shell keywords before a command, such as `then`
+    and `do`."""
+    i = 0
+    while i < len(argv) and argv[i] in RESERVED:
+        i += 1
+    return i + lead_index(argv[i:])
 
 
 def _runs_commands(argv) -> bool:

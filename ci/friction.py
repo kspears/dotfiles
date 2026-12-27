@@ -98,13 +98,6 @@ def text_of(content) -> str:
     return ""
 
 
-def timestamp(rec):
-    try:
-        return datetime.datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp()
-    except (KeyError, ValueError, AttributeError):
-        return None
-
-
 class Tally:
     """Counts for one group of sessions."""
 
@@ -135,23 +128,23 @@ def hook_block(rec, text):
     """(hook, rule) when this error result is a PreToolUse hook's deny, else None."""
     decision = rec.get("permissionDecision") or {}
     m = HOOK_ERROR.match(text)
-    if not m and not (decision.get("source") == "hook" and decision.get("decision") == "reject"):
-        return None
-    if not m:
+    if m:
+        return (m.group(2) or "other"), rule_name(m.group(3))
+    if decision.get("source") == "hook" and decision.get("decision") == "reject":
         return "other", "other"
-    return (m.group(2) or "other"), rule_name(m.group(3))
+    return None
 
 
 def scan(path, since, seen, tally, main):
     """Add one transcript file to tally. `seen` drops records a resumed session repeats."""
     count = tally.count
     uses = {}           # tool_use id -> dump row, for Bash
-    names = {}          # tool_use id -> tool name
+    counted = set()     # tool_use ids
     asked = set()
     last_text = None    # the agent's latest text since the last user message
     after_message = None
     review_open = False
-    assistant_records = 0
+    has_assistant = False
 
     def end_turn():
         nonlocal last_text
@@ -188,13 +181,13 @@ def scan(path, since, seen, tally, main):
             content = (rec.get("message") or {}).get("content")
             blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
             if kind == "assistant":
-                assistant_records += 1
+                has_assistant = True
                 for block in blocks:
                     if block.get("type") == "text" and block.get("text", "").strip():
                         last_text = block["text"]
-                    elif block.get("type") == "tool_use" and block.get("id") not in names:
+                    elif block.get("type") == "tool_use" and block.get("id") not in counted:
                         name, args = block.get("name"), block.get("input") or {}
-                        names[block["id"]] = name
+                        counted.add(block["id"])
                         count["tool calls"] += 1
                         if after_message is not None:
                             after_message += 1
@@ -245,7 +238,7 @@ def scan(path, since, seen, tally, main):
     end_turn()
     if after_message is not None:
         tally.per_message.append(after_message)
-    if assistant_records:
+    if has_assistant:
         count["sessions"] += 1
     tally.bash.extend(uses.values())
 
@@ -375,33 +368,35 @@ def replay(args) -> None:
             sys.exit(f"cannot read the hooks at {args.base}: {archive.stderr.decode().strip()}")
         subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True)
         old_dir = os.path.join(tmp, "dot_claude", "hooks")
-        # (column, hook, directory, flags): the same order in every result row.
-        runs = [(f"{args.base}", name, old_dir, []) for name in HOOKS]
-        runs += [("working tree", name, new_dir, []) for name in HOOKS]
-        runs.append(("working tree --ask", "git-safety.py", new_dir, ["--ask"]))
-        scripts = [hook_path(directory, name) for _, name, directory, _ in runs]
+        # (column, hook) -> (script, flags)
+        runs = {(title, name): (hook_path(directory, name), [])
+                for title, directory in ((args.base, old_dir), ("working tree", new_dir))
+                for name in HOOKS}
+        runs["working tree --ask", "git-safety.py"] = (hook_path(new_dir, "git-safety.py"), ["--ask"])
 
         def judge(row):
-            return [decide(script, run[3], row) for script, run in zip(scripts, runs)]
+            return {run: decide(script, flags, row) for run, (script, flags) in runs.items()}
 
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
             results = list(pool.map(judge, rows))
 
     print(f"{len(rows):,} distinct commands; hooks of {args.base} against the working tree")
     changed = []
-    for name, columns in (("block-secret-dumps.py", ((0, 2, "working tree"),)),
-                          ("git-safety.py", ((1, 3, "working tree"), (1, 4, "working tree --ask")))):
-        for old, new, title in columns:
-            moves = collections.Counter((r[old], r[new]) for r in results)
-            print(f"\n== {name}: {args.base} -> {title}")
-            for (before, after), n in sorted(moves.items(), key=lambda kv: (kv[0][0], -kv[1])):
-                mark = "  " if before == after else "* "
-                print(f"{mark}{n:6,}  {before}  ->  {after}")
-            new_blocks = sum(n for (b, a), n in moves.items() if b == "allow" and a != "allow")
-            lost = sum(n for (b, a), n in moves.items() if b != "allow" and a == "allow")
-            print(f"new blocks: {new_blocks:,}; lost blocks: {lost:,}")
-            changed += [{**row, "hook": name, "column": title, "old": r[old], "new": r[new]}
-                        for row, r in zip(rows, results) if r[old] != r[new]]
+    for new in runs:
+        title, name = new
+        if title == args.base:
+            continue
+        old = args.base, name
+        moves = collections.Counter((r[old], r[new]) for r in results)
+        print(f"\n== {name}: {args.base} -> {title}")
+        for (before, after), n in sorted(moves.items(), key=lambda kv: (kv[0][0], -kv[1])):
+            mark = "  " if before == after else "* "
+            print(f"{mark}{n:6,}  {before}  ->  {after}")
+        new_blocks = sum(n for (b, a), n in moves.items() if b == "allow" and a != "allow")
+        lost = sum(n for (b, a), n in moves.items() if b != "allow" and a == "allow")
+        print(f"new blocks: {new_blocks:,}; lost blocks: {lost:,}")
+        changed += [{**row, "hook": name, "column": title, "old": r[old], "new": r[new]}
+                    for row, r in zip(rows, results) if r[old] != r[new]]
     if out:
         write_private(out, changed)
         print(f"\nwrote {len(changed):,} changed decisions to {out}; it may hold secrets")

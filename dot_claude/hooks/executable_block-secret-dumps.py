@@ -30,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
-    lead_index, quoted_substitutions, read_payload, strip_file_heredocs,
+    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name, deny,
+    is_env_file, lead_index, quoted_substitutions, read_payload, strip_file_heredocs,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -244,7 +244,7 @@ def ps_shows_environment(argvs, depth: int = 0) -> bool:
         lead = lead_index(argv)
         if lead == len(argv):
             continue
-        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
+        wrapped = command_name(argv[lead]) in WRAPPERS
         exec_checked = False  # only the first tool word can be the command
         for i in range(lead, len(argv)):
             tool = command_name(argv[i])
@@ -318,14 +318,10 @@ def prints_secret_file(argvs) -> bool:
     """A reader as the command, or after a wrapper (`sudo cat .env`), with a secret
     file among its arguments."""
     for argv in argvs:
-        start = 0
-        while start < len(argv) and argv[start] in RESERVED:
-            start += 1
-        argv = argv[start:]
-        lead = lead_index(argv)
+        lead = command_index(argv)
         if lead == len(argv):
             continue
-        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
+        wrapped = command_name(argv[lead]) in WRAPPERS
         for i in range(lead, len(argv)):
             reader = command_name(argv[i])
             if reader in READERS and (i == lead or wrapped):
@@ -333,6 +329,14 @@ def prints_secret_file(argvs) -> bool:
                     return True
                 break
     return False
+
+
+def pattern_from_option(args) -> bool:
+    """True if an option gives a searcher its pattern, so no operand is one."""
+    return any(
+        a.split("=", 1)[0] in PATTERN_LONG if a.startswith("--")
+        else a.startswith("-") and ("e" in a or "f" in a)
+        for a in args)
 
 
 def operands(reader: str, args) -> list:
@@ -350,9 +354,7 @@ def operands(reader: str, args) -> list:
             for a in options):
         return []
     words = [a for a in args if not a.startswith("-")]
-    if reader in SEARCHERS and not (
-            any(a.split("=", 1)[0] in PATTERN_LONG for a in options)
-            or any("e" in s or "f" in s for s in short)):
+    if reader in SEARCHERS and not pattern_from_option(args):
         words = words[1:]
     return words
 
@@ -415,30 +417,24 @@ def data_spans(words):
     """(start, end) of the words of one simple command that are data: a searcher's
     pattern, or a `git commit` message."""
     plain = [unquoted(w) for w, _, _ in words]
-    lead = 0
-    while lead < len(plain) and plain[lead] in RESERVED:
-        lead += 1
-    lead += lead_index(plain[lead:])
+    lead = command_index(plain)
     if lead >= len(plain):
         return
     name = command_name(plain[lead])
     args = range(lead + 1, len(plain))
     if name in SEARCHERS:
-        options = [plain[i] for i in args if plain[i].startswith("-")]
-        short = [a[1:] for a in options if not a.startswith("--")]
-        if (any(a.split("=", 1)[0] in PATTERN_LONG for a in options)
-                or any("e" in s or "f" in s for s in short)):
+        if pattern_from_option(plain[lead + 1:]):
             # The pattern comes from an option: only the word after -e is one.
-            chosen = [i + 1 for i in args if plain[i] in PATTERN_OPTS and i + 1 < len(plain)]
+            chosen = [i for i in args if plain[i - 1] in PATTERN_OPTS]
         else:
             chosen = [i for i in args if not plain[i].startswith("-")][:1]
     elif name == "git" and "commit" in plain[lead + 1:]:
         after = range(plain.index("commit", lead + 1) + 1, len(plain))
-        chosen = [i + 1 for i in after if MESSAGE_OPT.fullmatch(plain[i]) and i + 1 < len(plain)]
-        chosen += [i for i in after if MESSAGE_ATTACHED.fullmatch(plain[i])]
+        chosen = [i for i in after if MESSAGE_OPT.fullmatch(plain[i - 1])
+                  or MESSAGE_ATTACHED.fullmatch(plain[i])]
     else:
         return
-    for i in sorted(set(chosen)):
+    for i in chosen:
         yield words[i][1], words[i][2]
 
 
@@ -597,20 +593,15 @@ def main() -> None:
     texts = [cmd]
     try:
         words = shlex.split(cmd)
-    except ValueError:
-        # Unbalanced quotes: match the raw text only. Its words can't be told
-        # apart, so none is dropped.
-        words = None
-    else:
         text = without_data_words(cmd)
         if text != cmd:
             texts = [text]
-            try:
-                words = shlex.split(text)
-            except ValueError:
-                words = None
-    if words is not None:
+            words = shlex.split(text)
         texts.append(" ".join(words))
+    except ValueError:
+        # Unbalanced quotes: match the raw text only. Where cmd itself has them, its
+        # words can't be told apart, so none is dropped.
+        pass
 
     for matches, reason in TEXT_RULES:
         if any(matches(t) for t in texts):

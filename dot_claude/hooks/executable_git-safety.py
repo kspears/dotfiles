@@ -42,7 +42,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, WRAPPERS, allow, bash_command, command_argvs, command_name, lead_index,
+    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name,
     quoted_substitutions, read_payload, strip_file_heredocs,
 )
 from _hookio import ask as _ask  # noqa: E402
@@ -360,6 +360,7 @@ def has_force(flags) -> bool:
 
 
 # --- checks ----------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
 def repo_root(repo: str) -> str:
     """One name per working tree, wherever inside it a command runs."""
     return run_git(repo, "rev-parse", "--show-toplevel") or os.path.realpath(repo)
@@ -761,21 +762,12 @@ def strip_message_args(tokens):
     return out
 
 
-def command_index(toks) -> int:
-    """Index of the word that is run: past VAR=value prefixes and shell keywords such
-    as `then` and `do` (len(toks) when there is none)."""
-    i = 0
-    while i < len(toks) and toks[i] in RESERVED:
-        i += 1
-    return i + lead_index(toks[i:])
-
-
 def command_words(toks):
     """The words of toks that name a command being run: the command word, and after a
-    wrapper such as sudo or xargs, or ssh, every later word, since the hook does not
+    wrapper such as sudo, xargs or ssh, every later word, since the hook does not
     parse their options. `grep truncate notes.md` names none."""
     i = command_index(toks)
-    if i < len(toks) and command_name(toks[i]) in WRAPPERS | {"ssh"}:
+    if i < len(toks) and command_name(toks[i]) in WRAPPERS:
         return toks[i:]
     return toks[i:i + 1]
 
@@ -798,6 +790,13 @@ def rm_targets(args):
     return targets
 
 
+@functools.lru_cache(maxsize=None)
+def is_ignored(real: str) -> bool:
+    """True if the repository around the real path ignores it. Cached: both passes over
+    the command line ask."""
+    return run_git(os.path.dirname(real), "check-ignore", "-q", "--", real) is not None
+
+
 def only_regenerable(targets) -> bool:
     """True if every path is, literally, an existing directory with a REGENERABLE
     name that git reports as ignored in the repository it is in. The real path is
@@ -812,9 +811,7 @@ def only_regenerable(targets) -> bool:
         if os.path.islink(path) or not os.path.isdir(path):
             return False
         real = os.path.realpath(path)
-        if os.path.basename(real) not in REGENERABLE:
-            return False
-        if run_git(os.path.dirname(real), "check-ignore", "-q", "--", real) is None:
+        if os.path.basename(real) not in REGENERABLE or not is_ignored(real):
             return False
     return True
 
