@@ -125,8 +125,9 @@ the same diff.
     of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails
     or is out of quota, use a second reviewer without `/code-review` and say so in the PR.
     Run Codex once per change, however many rounds follow: each run takes a large share of its 5-hour
-    limit. A change raised to Deep later gets its one run then. Later rounds, and reviews of commits
-    added later, use an Opus reviewer in its place.
+    limit. A change raised to Deep later gets its one run then. Rechecks of fixes go to one Opus
+    reviewer (section 5). Where the full Deep reviews run again, such as for new work added later, a
+    second Opus reviewer without `/code-review` takes Codex's place.
 
 ### In any other agent
 
