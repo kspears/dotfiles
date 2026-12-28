@@ -12,7 +12,7 @@ Importing this from a hook (the scripts run with an arbitrary cwd):
     from _hookio import allow, deny, read_payload
 
 FAIL-OPEN CONTRACT: a broken hook must never wedge the tool it gates. Everything
-here either allows or emits a well-formed deny; nothing raises on bad input. If
+here either allows or emits a well-formed deny or ask; nothing raises on bad input. If
 this module itself goes missing the import raises, the hook exits 1, and the
 harness treats a non-2 exit as a non-blocking error — loud on stderr, tool still
 proceeds. That is deliberate: a broken install should be noisy but not blocking.
@@ -37,20 +37,33 @@ def allow() -> None:
     sys.exit(0)
 
 
+def _decide(decision: str, reason: str, prefix: str = None) -> None:
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": (prefix or "") + reason,
+        }
+    }))
+    sys.exit(0)
+
+
 def deny(reason: str, prefix: str = None) -> None:
     """Emit the PreToolUse deny envelope and exit.
 
     Exits 0, not non-zero: the decision travels in the JSON body, and a non-zero
     exit would be read as a hook *error* rather than a deny.
     """
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (prefix or "") + reason,
-        }
-    }))
-    sys.exit(0)
+    _decide("deny", reason, prefix)
+
+
+def ask(reason: str, prefix: str = None) -> None:
+    """Emit the PreToolUse ask envelope and exit: the user is shown the reason and
+    decides. With nobody to answer, as in a headless run, the harness denies the
+    call and gives the reason to the model. Any hook's deny, and a deny rule in
+    settings, still wins over an ask.
+    """
+    _decide("ask", reason, prefix)
 
 
 def bash_command(payload: dict) -> str:
@@ -83,6 +96,17 @@ _RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch"}
 WRAPPERS = {"sudo", "doas", "env", "nohup", "nice", "time", "timeout", "xargs", "exec",
             "command", "stdbuf", "ionice", "watch"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+class Argv(list):
+    """The words of one simple command. `nested` is True for one found inside another
+    command's quoted argument (`sh -c`, `ssh`, `eval`) or inside a substitution: it
+    may run on another machine or in another directory than the command line does.
+    `before` and `after` are the punctuation around it (`&&`, `|`, `(`), without
+    redirections; `heredoc` is True when it is fed a here-document or here-string."""
+    nested = False
+    before = after = ""
+    heredoc = False
 
 
 def lead_index(argv) -> int:
@@ -223,7 +247,9 @@ def command_argvs(cmd: str, fallback: bool = True):
     yield from _plain_argvs(cmd, fallback)
     for inner in quoted_substitutions(cmd):
         try:
-            yield from _plain_argvs(inner, fallback)
+            for argv in _plain_argvs(inner, fallback):
+                argv.nested = True
+                yield argv
         except ValueError:
             continue
 
@@ -246,7 +272,7 @@ def _plain_argvs(cmd: str, fallback: bool):
         if not fallback:
             raise
         tokens = re.findall(r"[^\s;&|()<>`]+|\n", cmd)
-    argv, redirect_target = [], False
+    argv, redirect_target, before = Argv(), False, ""
     for tok in tokens + ["\n"]:
         if not tok or tok.strip(_PUNCT):  # a word ('' is a quoted empty argument)
             if redirect_target:
@@ -257,17 +283,22 @@ def _plain_argvs(cmd: str, fallback: bool):
         if set(tok) <= _REDIRECT and ("<" in tok or ">" in tok):
             if argv and argv[-1].isdigit():
                 argv.pop()  # the fd in 2>&1
+            argv.heredoc = argv.heredoc or "<<" in tok
             redirect_target = True
             continue
         redirect_target = False
         if not argv:
+            before += tok
             continue
+        argv.before, argv.after, before = before, tok, tok
         yield argv
         if _runs_commands(argv):
             for arg in argv:
                 if any(c.isspace() for c in arg):
-                    yield from command_argvs(arg, fallback)
-        argv = []
+                    for inner in command_argvs(arg, fallback):
+                        inner.nested = True
+                        yield inner
+        argv = Argv()
 
 
 # The last part of a .env or .dev.vars name that marks a template, such as

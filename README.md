@@ -84,3 +84,8 @@ is never touched), then:
 It needs `chezmoi`, `just`, `zsh`, `shellcheck`, `python3` and `git`. A template error in
 any profile fails the gate, so it catches problems before anyone applies on that
 kind of machine.
+
+`just friction` is not part of the gate. It reads the Claude Code transcripts on this
+machine and counts how often sessions waited on the user: turns ending in a question,
+bare go-ahead replies, and hook denials and asks. `ci/friction.py` documents its options,
+including a replay of old and new hooks over the commands in those transcripts.

@@ -423,5 +423,247 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
+# A here-document's body is read as commands, whatever it feeds: the hook does not
+# tell text written to a file from a script.
+HEREDOC_BODIES = [
+    ("cat > runbook.md <<'EOF'\nRestart it, then run systemctl show nginx\nEOF", "systemctl show"),
+    ("cat >> notes.md <<EOF\nNever run systemctl show on the gateway.\nEOF\nls", "systemctl show"),
+    ("tee docs/secrets.md <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
+    ("cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
+     "git commit -F /tmp/msg.txt", "systemctl show"),
+    ("cat > notes.md <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
+    # A multi-line substitution on the header line runs before the body starts.
+    ("cat > a.txt <<'EOF' && out=$(\n  systemctl show nginx\n)\nbody\nEOF", "systemctl show"),
+    ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
+    ("ssh web1 <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
+    ("cat <<'EOF' | sh\nansible-vault view vault.yml\nEOF", "ansible-vault view"),
+    ("sudo tee /etc/cron.d/x <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
+    ("cat > notes.md <<EOF\n$(op read op://vault/item/field)\nEOF", "op read"),
+    ("cat > notes.md <<'EOF'\ntext\nEOF\nsystemctl show nginx", "systemctl show"),
+    ("cat > notes.md <<'EOF' && cat .env\ntext\nEOF", "holds secrets"),
+    ("cat > copy.txt <<'EOF' < .env\ntext\nEOF", "holds secrets"),
+    # A backslash at the end of a body line, or of a comment, does not join the
+    # closing line to it: the commands after it are not part of a later body.
+    ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nsystemctl show nginx\n"
+     "cat > b.txt <<'EOF'\nhi\nEOF", "systemctl show"),
+    ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+     "holds secrets"),
+    ("cat > a.txt <<'EOF' # note \\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+     "holds secrets"),
+    # A file that is written and then run.
+    ("cat > dump.sh <<'EOF'\nsystemctl show nginx\nEOF\nbash dump.sh", "systemctl show"),
+    ("cat > /tmp/d.sh <<'EOF'\ncat /proc/1/environ\nEOF\nchmod +x /tmp/d.sh; /tmp/d.sh",
+     "/proc/<pid>/environ"),
+    ("cat > msg.txt <<'EOF'\nansible-vault view vault.yml\nEOF\n"
+     "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
+]
+
+# A text search's pattern and a commit message are read like any other text: the
+# hook does not tell a word that is data from one that is run.
+PATTERNS_AND_MESSAGES = [
+    ("grep -rn 'systemctl show' docs/", "systemctl show"),
+    ("rg 'op read' -g '*.md'", "op read"),
+    ("grep -n \"ansible-vault view\" Makefile", "ansible-vault view"),
+    ("grep -rn '/proc/self/environ' src/", "/proc/<pid>/environ"),
+    ("if grep -q 'systemctl show' deploy.sh; then echo found; fi", "systemctl show"),
+    ("git commit -m 'Stop using systemctl show in the health check'", "systemctl show"),
+    ("git add -A && git commit -m\"drop systemctl show\"", "systemctl show"),
+    ("git commit -m \"$(cat <<'EOF'\nDrop systemctl show\n\nIt printed Environment.\nEOF\n)\"",
+     "systemctl show"),
+    # A quote in a comment or a here-document body hides nothing that follows it.
+    ("# config check (grep doesn't show it)\nsystemctl show nginx\n# that's all", "systemctl show"),
+    ("cat > n.md <<'EOF'\ngrep doesn't help\nEOF\nsystemctl show nginx\n# it's done", "systemctl show"),
+    ("# note; git commit -m 'wip\nsystemctl show nginx\n# that's all", "systemctl show"),
+    ("grep 'it's' notes.md; systemctl show nginx", "systemctl show"),
+    ("git commit -m 'isn't; systemctl show nginx", "systemctl show"),
+    # After `--` the first word is the pattern, so the next one is the file.
+    ("grep -- -x /proc/self/environ", "/proc/<pid>/environ"),
+    # A sed script or jq filter can name a file to read, so it is not a pattern.
+    ("sed -n '1r /proc/self/environ' notes.txt", "/proc/<pid>/environ"),
+    ("jq '.[] | select(.cmd == \"systemctl show\")' log.json", "systemctl show"),
+    ("grep -rn foo docs/; systemctl show nginx", "systemctl show"),
+    ("grep PATTERN /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep -r '' /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep -f patterns.txt /proc/self/environ", "/proc/<pid>/environ"),
+    ("grep -e KEY /proc/self/environ", "/proc/<pid>/environ"),
+    ("sed -n p /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep \"$(op read op://vault/item/field)\" notes.md", "op read"),
+    ("grep \"`op read op://vault/item/field`\" notes.md", "op read"),
+    ("grep foo <(systemctl show nginx)", "systemctl show"),
+    ("grep foo notes.md && op read op://vault/item/field", "op read"),
+    ("grep foo notes.md | ssh web1 env", "printenv"),
+    ("echo 'systemctl show nginx' | sh", "systemctl show"),
+    ("ssh web1 \"grep foo notes.md; systemctl show nginx\"", "systemctl show"),
+    ("git commit -m \"$(systemctl show nginx)\"", "systemctl show"),
+    ("git commit -m \"`op read op://vault/item/field`\"", "op read"),
+    # The shell runs what an unquoted here-document holds.
+    ("git commit -m \"$(cat <<EOF\nkey $(op read op://vault/item/field)\nEOF\n)\"",
+     "op read"),
+    ("git commit -m msg && systemctl show nginx", "systemctl show"),
+    ("git commit -m 'msg'; ssh web1 env", "printenv"),
+    ("git commit -F /proc/self/environ", "/proc/<pid>/environ"),
+    ("git log -m 'x' && ansible-vault view vault.yml", "ansible-vault view"),
+    ("echo commit -m; systemctl show nginx", "systemctl show"),
+]
+
+# The env-over-ssh rule matches `ssh` and `env` anywhere in one command, inside a longer
+# word too. That is what catches a secret file printed through a program the reader
+# rule does not look past, so the harmless lines it also blocks stay blocked.
+SSH_LINES_NAMING_ENV = [
+    "ssh web1 'docker exec app cat /app/.env'",
+    "ssh web1 \"docker compose exec app cat .env\"",
+    "ssh web1 'kubectl exec pod -- cat /app/.env'",
+    "ssh web1 'find /srv -name .env -exec cat {} +'",
+    "ssh web1 'cut -d= -f2 /srv/app/.env'",
+    "ssh web1 \"awk 1 /srv/app/.env\"",
+    "ssh web1 'cat /srv/app/.env'  # don't commit this",
+    "# check the app's config\nssh web1 'cat /srv/app/.env'",
+    "ssh web1 cat /srv/app/prod.env",
+    "ssh web1 cat /etc/default/app-env",
+    "ssh web1 env",
+    "ssh web1 /usr/bin/env",
+    "ssh web1 \"env\"",
+    "ssh web1 env > remote-env.txt",
+    "ssh web1 'sudo printenv DB_PASSWORD'",
+    "ssh -i ~/.ssh/id_ed25519.pub web1 env",
+    # Harmless, and blocked all the same.
+    "ssh web1 docker compose --env-file prod.env up -d",
+    "ssh web1 env python3 /opt/app/run.py",
+    "ssh web1 'test -f /opt/app/env.sh && echo yes'",
+    "ssh web1 'chmod 600 /opt/app/.env'",
+]
+
+# Each false positive the filter no longer makes, with the plain dumps next to it that
+# must still be denied: (allowed commands, [(denied command, mentions)]).
+FIXED_FALSE_POSITIVES = {
+    "systemctl show naming the properties it prints": (
+        [
+            "systemctl show -p ActiveState nginx",
+            "systemctl show nginx --property=ActiveState,SubState",
+            "systemctl show -P MainPID nginx",
+            "sudo systemctl show nginx -p LoadState -p UnitFileState",
+            "systemctl show --property MainPID nginx | cut -d= -f2",
+            "ssh web1 'systemctl show -p ActiveState --value nginx'",
+            "ssh web1 'systemctl show -p ActiveState nginx; uptime'",
+            "systemctl show -p ActiveState 'nginx.service'",
+            "systemctl show -p ActiveState nginx 2>&1",
+            "systemctl show -p Id \"$(hostname)\"",
+            "systemctl show -p ActiveState nginx\ngrep Environment notes.md",
+            "systemctl show --no-pager -pActiveState \\\n  -p SubState nginx 2>/dev/null",
+            "# don't restart\nsystemctl show -p ActiveState 'web'",
+            "systemctl show -p ActiveState nginx  # narrow",
+            "systemctl show -p ActiveState 'my #unit'",
+            "ssh web1 \"systemctl show -p ActiveState 'nginx.service'\" -p 2222",
+        ],
+        [
+            ("systemctl show -p Environment nginx", "systemctl show"),
+            ("systemctl show -P Environment nginx", "systemctl show"),
+            ("systemctl show -pEnvironment nginx", "systemctl show"),
+            ("systemctl show -p ActiveState,Environment nginx", "systemctl show"),
+            ("systemctl show nginx -p ActiveState -p EnvironmentFiles", "systemctl show"),
+            ("systemctl show --property=environment nginx", "systemctl show"),
+            ("systemctl show -p SetCredential nginx", "systemctl show"),
+            ("systemctl show -p \"\" nginx", "systemctl show"),
+            ("systemctl show -p '' nginx", "systemctl show"),
+            ("systemctl show -p \"$PROP\" nginx", "systemctl show"),
+            ("systemctl show nginx -p ActiveState -p \"$PROP\"", "systemctl show"),
+            ("ssh web1 'systemctl show nginx -p ActiveState -p \"Environment\"'",
+             "systemctl show"),
+            # Quotes inside the command only wrap its words; the list goes on after them.
+            ("ssh web1 \"systemctl show -p ActiveState 'nginx' -p Environment\"",
+             "systemctl show"),
+            ("ssh web1 'systemctl show -p ActiveState \"nginx\" -p Environment'",
+             "systemctl show"),
+            ("systemctl show -p ActiveState 'nginx' -p Environment", "systemctl show"),
+            # An apostrophe in a comment before it throws the quote tracking off.
+            ("# don't restart\nsystemctl show -p ActiveState 'web' -p Environment",
+             "systemctl show"),
+            # An option the hook does not know may name a property: clustered, shortened.
+            ("systemctl show -p ActiveState -ap Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState --prop Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState --prop=Environment web", "systemctl show"),
+            # The list goes on after a redirection and over a line continuation.
+            ("systemctl show -p ActiveState 2>&1 -p Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState &>/dev/null -p Environment web", "systemctl show"),
+            ("systemctl show -p ActiveState web \\\n  -p Environment", "systemctl show"),
+            ("systemctl show web -pEnvironment", "systemctl show"),
+            # The words stop at a substitution or a `;` in a quoted name; a selector
+            # after it is still on the line.
+            ("systemctl show -p ActiveState $(hostname) -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState \"$(hostname)\" -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState `hostname` -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState 'a;b' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState $(hostname) \\\n  -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
+            ("systemctl show -p Id a $(systemctl show b)", "systemctl show"),
+            ("systemctl show -p Id a <(systemctl show b)", "systemctl show"),
+            ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
+            # A comment's words are no options, and a `#` inside a word starts none.
+            ("systemctl show nginx  # use -p ActiveState to narrow", "systemctl show"),
+            ("systemctl show nginx # -p ActiveState", "systemctl show"),
+            ("systemctl show nginx\t# -p ActiveState", "systemctl show"),
+            ("systemctl show -p ActiveState nginx '#' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState 'a #b' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState nginx#1 -p Environment", "systemctl show"),
+            # A -p that belongs to another command says nothing about this one.
+            ("ssh web1 'systemctl show nginx' -p 2222", "systemctl show"),
+            ("echo \"$(systemctl show nginx)\" -p x", "systemctl show"),
+            ("systemctl show nginx | grep -p ActiveState", "systemctl show"),
+        ],
+    ),
+}
+
+
+class TextRulesTest(unittest.TestCase):
+    def test_a_fixed_false_positive_is_allowed_and_the_dump_next_to_it_is_denied(self):
+        for kind, (allowed, denied) in FIXED_FALSE_POSITIVES.items():
+            for command in allowed:
+                with self.subTest(kind=kind, command=command):
+                    res = run_hook(HOOK, bash_payload(command))
+                    self.assertTrue(res.allowed, res.stdout + res.stderr)
+            for command, mentions in denied:
+                with self.subTest(kind=kind, command=command):
+                    res = run_hook(HOOK, bash_payload(command))
+                    self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                    self.assertTrue(res.reason.startswith(PREFIX), res.reason)
+                    self.assertIn(mentions, res.reason)
+
+    def test_a_here_document_body_is_read_whatever_it_feeds(self):
+        for command, mentions in HEREDOC_BODIES:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn(mentions, res.reason)
+
+    def test_a_pattern_or_message_is_read_like_any_text(self):
+        for command, mentions in PATTERNS_AND_MESSAGES:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn(mentions, res.reason)
+
+    def test_an_ssh_line_that_names_env_is_denied(self):
+        for command in SSH_LINES_NAMING_ENV:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn("printenv", res.reason)
+
+    def test_text_rules_stay_linear_on_long_commands(self):
+        for label, command in (
+            ("patterns", "grep " + "'a b' " * 40000),
+            ("messages", "git commit " + "-m x " * 40000),
+            ("open quotes", "grep " + '"a ' * 40000),
+            ("substitutions", "sed " + '"$(a)" ' * 20000),
+            ("commands", "grep a b; " * 40000),
+            ("here-documents", "cat > f <<'A'\nx\nA\n" * 20000),
+        ):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
+
 if __name__ == "__main__":
     unittest.main()

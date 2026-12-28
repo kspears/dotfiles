@@ -366,6 +366,74 @@ def redirects_secret_file(text: str) -> bool:
     return any(is_secret_file(m.group(2)) for m in INPUT_REDIRECT.finditer(text))
 
 
+# --- systemctl show (text-based) ---------------------------------------------------
+# The words after `systemctl show`, to the end of the command: through the `&` of a
+# redirection (`2>&1`, `&>file`), and up to a comment, whose words are no options, or
+# to a substitution, which is read as a command of its own.
+# Line continuations are joined before it is used.
+SYSTEMCTL_SHOW = re.compile(
+    r"\bsystemctl\s+show\b((?:[^\n;&|()`#]|(?<=\S)#|(?<=>)&|&(?=>))*)", re.I)
+# Options that take no value and choose no property.
+SYSTEMCTL_PLAIN_OPTIONS = {"--no-pager", "--value", "--user", "--system", "--full",
+                           "-l", "--all", "-a", "-q", "--quiet"}
+QUOTE_OR_ESCAPE = re.compile(r"""\\.|['"]""", re.S)
+
+
+def systemctl_shows_environment(text: str) -> bool:
+    """`systemctl show`, unless it names the properties to print and none of them is
+    an Environment or credential one: `systemctl show -p ActiveState,SubState nginx` is how a
+    unit's state is read. A property list the hook can't read, such as a variable
+    (`-p "$PROPS"`), counts as one that may name it.
+
+    The command ends where the quoted string it stands in ends
+    (`ssh host 'systemctl show unit' -p 22`); quotes inside it only wrap its words
+    (`ssh host "systemctl show -p ActiveState 'unit' -p Environment"`)."""
+    text = text.replace("\\\n", " ")
+    quote, pos = "", 0  # the quote that is open at pos
+    for m in SYSTEMCTL_SHOW.finditer(text):
+        for q in QUOTE_OR_ESCAPE.finditer(text, pos, m.start()):
+            mark = q.group()[-1] if quote == "'" else q.group()
+            if mark == quote:
+                quote = ""
+            elif not quote and mark in "'\"":
+                quote = mark
+        pos = m.start()
+        # Read it both ways: the quote tracking above is off when a quote character
+        # stands in a comment, and then the list goes on past the cut.
+        readings = {m.group(1), m.group(1).partition(quote)[0] if quote else m.group(1)}
+        if not all(names_safe_properties(args) for args in readings):
+            return True
+        # Where the words stop short of the line's end (a substitution, a `;` inside
+        # a quoted name, a `#` that is not a comment after all), a selector may
+        # follow that the reading above did not see.
+        line_end = text.find("\n", m.end())
+        if "environment" in text[m.end():len(text) if line_end < 0 else line_end].lower():
+            return True
+    return False
+
+
+def names_safe_properties(args: str) -> bool:
+    """True if these words after `systemctl show` name the properties to print, none
+    is an Environment or credential one, and every option among them is one the hook knows: a
+    clustered or shortened option (`-ap`, `--prop`) may name a property unseen."""
+    if re.search(r"""(['"])\1""", args):
+        return False  # an empty word: the value of a -p before it would be read wrong
+    words = iter(args.replace("'", "").replace('"', "").split())
+    named = []
+    for word in words:
+        if word in ("-p", "-P", "--property"):
+            named.append(next(words, ""))
+        elif word.startswith("--property="):
+            named.append(word.partition("=")[2])
+        elif re.fullmatch(r"-[pP].+", word):
+            named.append(word[2:])
+        elif word.startswith("-") and word not in SYSTEMCTL_PLAIN_OPTIONS:
+            return False
+    return bool(named) and all(
+        re.fullmatch(r"[\w,]+", names) and not re.search("environment|credential", names, re.I)
+        for names in named)
+
+
 SECRET_FILE_REASON = (
     "This prints a file that holds secrets (.env, .dev.vars, a private key, .netrc, cloud "
     "credentials). List the names with `cut -d= -f1 .env`, read a template such as "
@@ -382,10 +450,11 @@ KUBECTL_REASON = (
 # (matcher(text) -> bool, deny reason): run on the raw and the shell-unquoted text.
 TEXT_RULES = [
     (
-        re.compile(r"\bsystemctl\s+show\b", re.I).search,
+        systemctl_shows_environment,
         "`systemctl show` dumps every unit property including Environment= values "
-        "that may carry API keys. Use `systemctl is-active`, `systemctl is-enabled`, "
-        "or `systemctl status --no-pager -n 0` (omits Environment) instead.",
+        "that may carry API keys. Name the properties needed (`systemctl show -p "
+        "ActiveState,SubState <unit>`), or use `systemctl is-active`, `systemctl "
+        "is-enabled`, or `systemctl status --no-pager -n 0` (omits Environment).",
     ),
     (
         reads_proc_environ,
