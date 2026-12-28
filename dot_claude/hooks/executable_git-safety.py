@@ -403,18 +403,17 @@ def check_staged_secrets(repo: str, amend_all: bool):
             + ". Remove them from the index (git restore --staged <f>) and add them to "
             ".gitignore — secrets belong in 1Password / Ansible Vault, not git."
         )
-    # One taken out of the index but still on disk and not ignored comes back with
-    # the next `git add .`.
+    # One taken out of the index but still on disk can come back in the same commit,
+    # ignored or not: `git commit <path>` and `git add -f` read it from disk.
     root = repo_root(repo)
     dropped = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=D")
     back = [p for p in secret_paths(dropped.splitlines() if dropped else [], root)
-            if os.path.exists(os.path.join(root, p))
-            and run_git(root, "check-ignore", "-q", "--", p) is None]
+            if os.path.lexists(os.path.join(root, p))]
     if back:
         deny(
-            "this commit stops tracking secret-shaped files that are still on disk and "
-            "not ignored: " + ", ".join(sorted(set(back))) + ". Add them to .gitignore "
-            "first, or the next `git add .` stages them again."
+            "this commit stops tracking secret-shaped files that are still on disk: "
+            + ", ".join(sorted(set(back))) + ". The hook can't tell that the commit "
+            "leaves them out, so ask the user to make it."
         )
 
 

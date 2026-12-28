@@ -413,8 +413,10 @@ def systemctl_shows_environment(text: str) -> bool:
 
 def names_safe_properties(args: str) -> bool:
     """True if these words after `systemctl show` name the properties to print, none
-    is an Environment one, and every option among them is one the hook knows: a
+    is an Environment or credential one, and every option among them is one the hook knows: a
     clustered or shortened option (`-ap`, `--prop`) may name a property unseen."""
+    if re.search(r"""(['"])\1""", args):
+        return False  # an empty word: the value of a -p before it would be read wrong
     words = iter(args.replace("'", "").replace('"', "").split())
     named = []
     for word in words:
@@ -426,8 +428,9 @@ def names_safe_properties(args: str) -> bool:
             named.append(word[2:])
         elif word.startswith("-") and word not in SYSTEMCTL_PLAIN_OPTIONS:
             return False
-    return bool(named) and all(re.fullmatch(r"[\w,]+", names)
-                               and "environment" not in names.lower() for names in named)
+    return bool(named) and all(
+        re.fullmatch(r"[\w,]+", names) and not re.search("environment|credential", names, re.I)
+        for names in named)
 
 
 SECRET_FILE_REASON = (

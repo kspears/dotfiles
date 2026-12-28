@@ -497,9 +497,9 @@ SSH_LINES_NAMING_ENV = [
     "ssh web1 'chmod 600 /opt/app/.env'",
 ]
 
-# Text that names a command without running it, each kind with the plain dump next
-# to it that must still be denied: (allowed commands, [(denied command, mentions)]).
-TEXT_NOT_COMMANDS = {
+# Each false positive the filter no longer makes, with the plain dumps next to it that
+# must still be denied: (allowed commands, [(denied command, mentions)]).
+FIXED_FALSE_POSITIVES = {
     "systemctl show naming the properties it prints": (
         [
             "systemctl show -p ActiveState nginx",
@@ -526,6 +526,9 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show -p ActiveState,Environment nginx", "systemctl show"),
             ("systemctl show nginx -p ActiveState -p EnvironmentFiles", "systemctl show"),
             ("systemctl show --property=environment nginx", "systemctl show"),
+            ("systemctl show -p SetCredential nginx", "systemctl show"),
+            ("systemctl show -p \"\" nginx", "systemctl show"),
+            ("systemctl show -p '' nginx", "systemctl show"),
             ("systemctl show -p \"$PROP\" nginx", "systemctl show"),
             ("systemctl show nginx -p ActiveState -p \"$PROP\"", "systemctl show"),
             ("ssh web1 'systemctl show nginx -p ActiveState -p \"Environment\"'",
@@ -575,9 +578,9 @@ TEXT_NOT_COMMANDS = {
 }
 
 
-class TextThatRunsNothingTest(unittest.TestCase):
-    def test_text_is_allowed_and_the_dump_next_to_it_is_denied(self):
-        for kind, (allowed, denied) in TEXT_NOT_COMMANDS.items():
+class TextRulesTest(unittest.TestCase):
+    def test_a_fixed_false_positive_is_allowed_and_the_dump_next_to_it_is_denied(self):
+        for kind, (allowed, denied) in FIXED_FALSE_POSITIVES.items():
             for command in allowed:
                 with self.subTest(kind=kind, command=command):
                     res = run_hook(HOOK, bash_payload(command))

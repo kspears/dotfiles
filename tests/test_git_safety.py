@@ -90,7 +90,7 @@ class CommitOnMainTest(GitSafetyTestCase):
     def setUp(self):
         super().setUp()
         self.main = make_repo(self.tmp, "main")
-        seed(self.main)  # a repository's first commit is allowed: see FirstCommitTest
+        seed(self.main)  # a repository's first commit is allowed: see CommitOnMainFixesTest
 
     def test_commit_on_main_is_denied(self):
         for command in (
@@ -883,16 +883,28 @@ class StagedDeletionTest(GitSafetyTestCase):
         os.makedirs(self.sub)
 
     def test_staged_deletion_of_a_secret_file_is_allowed(self):
-        git(self.feature, "rm", "-q", "--cached", ".env")
-        write(self.feature, ".gitignore", ".env\n")
-        self.assertAllowedBothWays("git commit -m 'stop tracking .env'")
+        git(self.feature, "rm", "-q", ".env")
+        self.assertAllowedBothWays("git commit -m 'remove .env'")
+        self.assertAllowedBothWays("git commit -m 'remove .env' .", cwd=self.sub)
 
-    def test_staged_deletion_of_a_file_that_can_come_back_is_denied(self):
-        # Still on disk and not ignored: the next `git add .` stages it again.
+    def test_staged_deletion_of_a_file_still_on_disk_is_denied(self):
+        # `git commit <path>` and `git add -f` read the file from disk again, ignored
+        # or not, so the hook can't tell that the commit leaves it out.
         git(self.feature, "rm", "-q", "--cached", ".env")
-        self.assertDenied("git commit -m 'stop tracking .env'", mentions=".gitignore")
-        self.assertDenied("git add . && git commit -m 'msg'", mentions=".env", ask=True)
-        self.assertDenied("git commit -m 'msg'", cwd=self.sub, mentions=".env")
+        for ignored in (False, True):
+            if ignored:
+                write(self.feature, ".gitignore", ".env\n")
+            for command in (
+                "git commit -m 'stop tracking .env'",
+                "git commit -m 'msg' .",
+                "git commit -m 'msg' .env .gitignore",
+                "git add . && git commit -m 'msg'",
+                "git add -f . && git commit -m 'msg'",
+            ):
+                with self.subTest(command=command, ignored=ignored):
+                    self.assertDenied(command, mentions="still on disk")
+                    self.assertDenied(command, mentions="still on disk", ask=True)
+            self.assertDenied("git commit -m 'msg'", cwd=self.sub, mentions=".env")
 
     def test_deletion_picked_up_by_commit_all_is_allowed(self):
         os.remove(os.path.join(self.feature, ".env"))
