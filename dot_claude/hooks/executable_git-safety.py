@@ -24,11 +24,11 @@ the flag every rule denies.
 Anything in a scratchpad is deleted with `sweep-scratch.py --clear`, which checks
 the path itself.
 
-Rule 1 judges a commit in the directory the command line starts in, with one
-exception: a line that begins with its one `cd /absolute/path` is judged there
-(see followable). The hook does not emulate a shell, so any other line (a second
-`cd`, a relative one, `git switch`, `&`) is judged from where it starts, and a
-commit is always judged by the branch checked out when the hook runs.
+Rules 1 and 4 judge a commit or a `git add` in the directory the command line
+starts in, with one exception: a line that begins with its one `cd /absolute/path`
+is judged there (see followable). The hook does not emulate a shell, so any other
+line (a second `cd`, a relative one, `git switch`, `&`) is judged from where it
+starts, and always by the branch and the index as they are when the hook runs.
 
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
 global options (`git -C /path commit`) don't slip past. Fails OPEN on malformed
@@ -60,7 +60,8 @@ CWD = "."
 SHELL_ENV = {}
 NEW_ALIASES = {}
 # The directory of the `cd` the line begins with, when followable() can follow it,
-# or None. Only then is a commit judged anywhere but where the line starts.
+# or None. Only then is a commit or a `git add` judged anywhere but where the line
+# starts.
 RUNS_IN = None
 DEFAULT_BRANCHES = ("main", "master")
 
@@ -388,12 +389,10 @@ def check_commit_on_main(repo: str):
 
 
 def check_staged_secrets(repo: str, amend_all: bool):
-    # --diff-filter=d: a deletion takes a secret-shaped file out of the commit (the
-    # second check below is for one that can come back).
-    names = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=d")
+    names = run_git(repo, "diff", "--cached", "--name-only")
     paths = names.splitlines() if names else []
     if amend_all:
-        unstaged = run_git(repo, "diff", "--name-only", "--diff-filter=d")
+        unstaged = run_git(repo, "diff", "--name-only")
         if unstaged:
             paths += unstaged.splitlines()
     hits = secret_paths(paths, repo)
@@ -402,18 +401,6 @@ def check_staged_secrets(repo: str, amend_all: bool):
             "this commit includes secret-shaped files: " + ", ".join(sorted(set(hits)))
             + ". Remove them from the index (git restore --staged <f>) and add them to "
             ".gitignore — secrets belong in 1Password / Ansible Vault, not git."
-        )
-    # One taken out of the index but still on disk can come back in the same commit,
-    # ignored or not: `git commit <path>` and `git add -f` read it from disk.
-    root = repo_root(repo)
-    dropped = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=D")
-    back = [p for p in secret_paths(dropped.splitlines() if dropped else [], root)
-            if os.path.lexists(os.path.join(root, p))]
-    if back:
-        deny(
-            "this commit stops tracking secret-shaped files that are still on disk: "
-            + ", ".join(sorted(set(back))) + ". The hook can't tell that the commit "
-            "leaves them out, so ask the user to make it."
         )
 
 

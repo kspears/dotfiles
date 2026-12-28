@@ -874,22 +874,17 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
 
 
 class StagedDeletionTest(GitSafetyTestCase):
+    """A commit that deletes or stops tracking a secret-shaped file is denied like one
+    that adds it. The hook reads the index before the line runs, and the same line can
+    bring the file back: `git commit <path>` and `git add -f` read it from disk."""
+
     def setUp(self):
         super().setUp()
         write(self.feature, ".env", "KEY=1\n")
         git(self.feature, "add", ".env")
         git(self.feature, "commit", "-q", "-m", "a secret that should never have been here")
-        self.sub = os.path.join(self.feature, "src")
-        os.makedirs(self.sub)
 
-    def test_staged_deletion_of_a_secret_file_is_allowed(self):
-        git(self.feature, "rm", "-q", ".env")
-        self.assertAllowedBothWays("git commit -m 'remove .env'")
-        self.assertAllowedBothWays("git commit -m 'remove .env' .", cwd=self.sub)
-
-    def test_staged_deletion_of_a_file_still_on_disk_is_denied(self):
-        # `git commit <path>` and `git add -f` read the file from disk again, ignored
-        # or not, so the hook can't tell that the commit leaves it out.
+    def test_staged_deletion_of_a_secret_file_is_denied(self):
         git(self.feature, "rm", "-q", "--cached", ".env")
         for ignored in (False, True):
             if ignored:
@@ -902,20 +897,16 @@ class StagedDeletionTest(GitSafetyTestCase):
                 "git add -f . && git commit -m 'msg'",
             ):
                 with self.subTest(command=command, ignored=ignored):
-                    self.assertDenied(command, mentions="still on disk")
-                    self.assertDenied(command, mentions="still on disk", ask=True)
-            self.assertDenied("git commit -m 'msg'", cwd=self.sub, mentions=".env")
+                    self.assertDenied(command, mentions=".env")
+                    self.assertDenied(command, mentions=".env", ask=True)
 
-    def test_deletion_picked_up_by_commit_all_is_allowed(self):
+    def test_deletion_of_a_file_gone_from_disk_is_denied(self):
         os.remove(os.path.join(self.feature, ".env"))
-        self.assertAllowedBothWays("git commit -am 'remove .env'")
-
-    def test_staged_change_to_a_secret_file_is_still_denied(self):
-        write(self.feature, ".env", "KEY=2\n")
-        self.assertDenied("git commit -am 'msg'", mentions=".env")
-        git(self.feature, "add", ".env")
-        self.assertDenied("git commit -m 'msg'", mentions=".env")
-        self.assertDenied("git commit -m 'msg'", mentions=".env", ask=True)
+        self.assertDenied("git commit -am 'remove .env'", mentions=".env")
+        self.assertDenied("echo K=v > .env && git add . && git commit -am 'msg'", mentions=".env")
+        git(self.feature, "rm", "-q", ".env")
+        self.assertDenied("git commit -m 'remove .env'", mentions=".env")
+        self.assertDenied("cp .env.example .env && git commit -m 'msg' .env", mentions=".env")
 
 
 class DestructiveFixesTest(GitSafetyTestCase):
