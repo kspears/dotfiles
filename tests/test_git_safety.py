@@ -623,6 +623,19 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
         seed(fresh)
         self.assertDenied("git add . && git commit -m 'second'", cwd=fresh, mentions="'master'")
 
+    def test_a_branch_with_no_commit_in_a_repository_with_history_is_denied(self):
+        git(self.feature, "switch", "-q", "--orphan", "main")
+        self.assertDenied("git commit -m 'msg'", mentions="'main'")
+        self.assertDenied("git commit -m 'msg'", mentions="'main'", ask=True)
+
+    def test_cd_decides_where_an_added_vault_file_is_read(self):
+        other = make_repo(self.tmp, "other")
+        write(other, "vault.yml", VAULT_CIPHERTEXT)
+        self.assertAllowedBothWays(f"cd {other} && git add vault.yml")
+        write(other, "vault.yml", "db_password: hunter2\n")
+        write(self.feature, "vault.yml", VAULT_CIPHERTEXT)
+        self.assertDenied(f"cd {other} && git add vault.yml", mentions="vault.yml")
+
     def test_cd_decides_which_repository_is_judged(self):
         self.assertAllowedBothWays(f"cd {self.feature} && git commit -m 'msg'", cwd=self.main)
         self.assertAllowedBothWays(f"cd {self.tmp} && git -C feat-x commit -m 'msg'", cwd=self.main)
@@ -866,10 +879,20 @@ class StagedDeletionTest(GitSafetyTestCase):
         write(self.feature, ".env", "KEY=1\n")
         git(self.feature, "add", ".env")
         git(self.feature, "commit", "-q", "-m", "a secret that should never have been here")
+        self.sub = os.path.join(self.feature, "src")
+        os.makedirs(self.sub)
 
     def test_staged_deletion_of_a_secret_file_is_allowed(self):
         git(self.feature, "rm", "-q", "--cached", ".env")
+        write(self.feature, ".gitignore", ".env\n")
         self.assertAllowedBothWays("git commit -m 'stop tracking .env'")
+
+    def test_staged_deletion_of_a_file_that_can_come_back_is_denied(self):
+        # Still on disk and not ignored: the next `git add .` stages it again.
+        git(self.feature, "rm", "-q", "--cached", ".env")
+        self.assertDenied("git commit -m 'stop tracking .env'", mentions=".gitignore")
+        self.assertDenied("git add . && git commit -m 'msg'", mentions=".env", ask=True)
+        self.assertDenied("git commit -m 'msg'", cwd=self.sub, mentions=".env")
 
     def test_deletion_picked_up_by_commit_all_is_allowed(self):
         os.remove(os.path.join(self.feature, ".env"))
@@ -898,7 +921,7 @@ class DestructiveFixesTest(GitSafetyTestCase):
             "ssh host 'truncate -s 0 /var/log/app.log'",
             "ssh host truncate -s 0 /var/log/app.log",
             "bash -c 'truncate -s 0 app.log'",
-            # Run by another command, which only a search for text rules out.
+            # Run by another command.
             "find . -name '*.log' -exec truncate -s 0 {} +",
             "docker exec app truncate -s 0 /var/log/app.log",
             "kubectl exec pod -- truncate -s 0 /var/log/app.log",

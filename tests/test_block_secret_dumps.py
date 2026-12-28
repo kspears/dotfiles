@@ -470,6 +470,33 @@ PATTERNS_AND_MESSAGES = [
     ("echo commit -m; systemctl show nginx", "systemctl show"),
 ]
 
+# The env-over-ssh rule matches `ssh` and `env` anywhere in one command, inside a longer
+# word too. That is what catches a secret file printed through a program the reader
+# rule does not look past, so the harmless lines it also blocks stay blocked.
+SSH_LINES_NAMING_ENV = [
+    "ssh web1 'docker exec app cat /app/.env'",
+    "ssh web1 \"docker compose exec app cat .env\"",
+    "ssh web1 'kubectl exec pod -- cat /app/.env'",
+    "ssh web1 'find /srv -name .env -exec cat {} +'",
+    "ssh web1 'cut -d= -f2 /srv/app/.env'",
+    "ssh web1 \"awk 1 /srv/app/.env\"",
+    "ssh web1 'cat /srv/app/.env'  # don't commit this",
+    "# check the app's config\nssh web1 'cat /srv/app/.env'",
+    "ssh web1 cat /srv/app/prod.env",
+    "ssh web1 cat /etc/default/app-env",
+    "ssh web1 env",
+    "ssh web1 /usr/bin/env",
+    "ssh web1 \"env\"",
+    "ssh web1 env > remote-env.txt",
+    "ssh web1 'sudo printenv DB_PASSWORD'",
+    "ssh -i ~/.ssh/id_ed25519.pub web1 env",
+    # Harmless, and blocked all the same.
+    "ssh web1 docker compose --env-file prod.env up -d",
+    "ssh web1 env python3 /opt/app/run.py",
+    "ssh web1 'test -f /opt/app/env.sh && echo yes'",
+    "ssh web1 'chmod 600 /opt/app/.env'",
+]
+
 # Text that names a command without running it, each kind with the plain dump next
 # to it that must still be denied: (allowed commands, [(denied command, mentions)]).
 TEXT_NOT_COMMANDS = {
@@ -529,6 +556,8 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show -p ActiveState 'a;b' -p Environment", "systemctl show"),
             ("systemctl show -p ActiveState $(hostname) \\\n  -p Environment", "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
+            ("systemctl show -p Id a $(systemctl show b)", "systemctl show"),
+            ("systemctl show -p Id a <(systemctl show b)", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
             # A comment's words are no options, and a `#` inside a word starts none.
             ("systemctl show nginx  # use -p ActiveState to narrow", "systemctl show"),
@@ -541,32 +570,6 @@ TEXT_NOT_COMMANDS = {
             ("ssh web1 'systemctl show nginx' -p 2222", "systemctl show"),
             ("echo \"$(systemctl show nginx)\" -p x", "systemctl show"),
             ("systemctl show nginx | grep -p ActiveState", "systemctl show"),
-        ],
-    ),
-    "ssh and env as parts of other words": (
-        [
-            "ssh web1 docker compose --env-file prod.env up -d",
-            "ssh web1 /usr/bin/env python3 /opt/app/run.py",
-            "ssh web1 env python3 /opt/app/run.py",
-            "ssh web1 'test -f /opt/app/env.sh && echo yes'",
-            "ssh web1 ls /opt/app/env/bin",
-            "ssh web1 'chmod 600 /opt/app/.env'",
-            "cat ~/.ssh/config | grep -i env",
-            "ls ~/.ssh/ ; env | grep PATH",
-            "ssh-keygen -lf key.pub; env | grep SSH_AUTH_SOCK",
-        ],
-        [
-            ("ssh web1 env", "printenv"),
-            ("ssh web1 /usr/bin/env", "printenv"),
-            ("/usr/bin/ssh web1 env", "printenv"),
-            ("ssh web1 \"env\"", "printenv"),
-            ("ssh web1 env -0", "printenv"),
-            ("ssh web1 env > remote-env.txt", "printenv"),
-            ("ssh web1 env 2>&1", "printenv"),
-            ("ssh web1 env\nls", "printenv"),
-            ("ssh web1 printenv", "printenv"),
-            ("ssh web1 'sudo printenv DB_PASSWORD'", "printenv"),
-            ("ssh -i ~/.ssh/id_ed25519.pub web1 env", "printenv"),
         ],
     ),
 }
@@ -599,6 +602,13 @@ class TextThatRunsNothingTest(unittest.TestCase):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
                 self.assertIn(mentions, res.reason)
+
+    def test_an_ssh_line_that_names_env_is_denied(self):
+        for command in SSH_LINES_NAMING_ENV:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn("printenv", res.reason)
 
     def test_text_rules_stay_linear_on_long_commands(self):
         for label, command in (

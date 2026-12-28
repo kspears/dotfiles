@@ -44,8 +44,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, allow, bash_command, command_argvs, command_name, quoted_substitutions,
-    read_payload,
+    allow, bash_command, command_argvs, command_name, quoted_substitutions, read_payload,
 )
 from _hookio import ask as _ask  # noqa: E402
 from _hookio import deny as _deny  # noqa: E402
@@ -80,8 +79,8 @@ LONE_AMPERSAND = re.compile(r"(?<![&>])&(?![&>])")
 # backtick) ends the following.
 JOINTS = re.compile(r"(?:&&|\|\||[;|\n])*")
 # Words that open or close a block of shell control flow, or a function.
-BLOCK_WORDS = RESERVED | {"}", "for", "case", "select", "function", "coproc",
-                          "fi", "done", "esac"}
+BLOCK_WORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "for",
+               "case", "select", "function", "coproc", "fi", "done", "esac"}
 # A git command aimed at a repository other than the one its directory is in.
 OTHER_REPOSITORY = re.compile(r"--git-dir|--work-tree|GIT_DIR=|GIT_WORK_TREE=")
 
@@ -378,8 +377,9 @@ def check_commit_on_main(repo: str):
     branch = run_git(repo, "symbolic-ref", "--short", "HEAD")
     if branch not in DEFAULT_BRANCHES:
         return
-    if run_git(repo, "rev-parse", "--verify", "-q", "HEAD") is None:
-        return  # no commit yet: a new repository's first commit goes on its default branch
+    if (run_git(repo, "rev-parse", "--verify", "-q", "HEAD") is None
+            and run_git(repo, "for-each-ref", "--count=1") == ""):
+        return  # no commit and no ref: a new repository's first commit goes here
     deny(
         f"this would commit directly to '{branch}'. Create a feature branch first "
         f"(git switch -c fix/... or feat/...) and commit there. To exempt this repo, "
@@ -388,7 +388,8 @@ def check_commit_on_main(repo: str):
 
 
 def check_staged_secrets(repo: str, amend_all: bool):
-    # --diff-filter=d: a deletion takes a secret-shaped file out of the commit.
+    # --diff-filter=d: a deletion takes a secret-shaped file out of the commit (the
+    # second check below is for one that can come back).
     names = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=d")
     paths = names.splitlines() if names else []
     if amend_all:
@@ -401,6 +402,19 @@ def check_staged_secrets(repo: str, amend_all: bool):
             "this commit includes secret-shaped files: " + ", ".join(sorted(set(hits)))
             + ". Remove them from the index (git restore --staged <f>) and add them to "
             ".gitignore — secrets belong in 1Password / Ansible Vault, not git."
+        )
+    # One taken out of the index but still on disk and not ignored comes back with
+    # the next `git add .`.
+    root = repo_root(repo)
+    dropped = run_git(repo, "diff", "--cached", "--name-only", "--diff-filter=D")
+    back = [p for p in secret_paths(dropped.splitlines() if dropped else [], root)
+            if os.path.exists(os.path.join(root, p))
+            and run_git(root, "check-ignore", "-q", "--", p) is None]
+    if back:
+        deny(
+            "this commit stops tracking secret-shaped files that are still on disk and "
+            "not ignored: " + ", ".join(sorted(set(back))) + ". Add them to .gitignore "
+            "first, or the next `git add .` stages them again."
         )
 
 
@@ -607,7 +621,7 @@ def stored_refspec_applies(stored: str, refspecs, refs) -> bool:
 
 
 def check_stored_push_config(scope, push_args):
-    """Deny a push that stored config would turn into a force-push.
+    """Gate a push that stored config would turn into a force-push.
 
     Reads the config git itself would use, so a '+' refspec or mirror mode is
     caught however it got there: git config, an include file, GIT_CONFIG_GLOBAL,
@@ -673,7 +687,7 @@ def forces_push(key: str, value) -> bool:
 
 
 def check_config_value(key: str, value, depth):
-    """Deny config that would make a later plain `git push` force-update refs,
+    """Gate config that would make a later plain `git push` force-update refs,
     including an alias whose expansion force-pushes."""
     if forces_push(key, value):
         effect = ("turns every later `git push` into a force-push" if PUSH_KEY.fullmatch(key)
@@ -686,7 +700,7 @@ def check_config_value(key: str, value, depth):
 
 
 def check_hidden_config(key: str, keys=FORCING_KEYS):
-    """Deny a forcing-capable key whose value the hook cannot see (env vars)."""
+    """Gate a forcing-capable key whose value the hook cannot see (env vars)."""
     if any(k.fullmatch(key) for k in keys):
         gate(
             f"{key} is set from an environment variable this hook can't read, so it "
@@ -722,7 +736,7 @@ def check_env_config(tokens):
 
 
 def check_config_set(args, depth):
-    """Deny `git config` storing a key that would make a later push force."""
+    """Gate `git config` storing a key that would make a later push force."""
     positional = [a for a in args if not a.startswith("-")]
     if positional[:1] in (["get"], ["unset"], ["list"]) or any(
         a.startswith(("--get", "--unset")) for a in args
@@ -738,7 +752,7 @@ def check_config_set(args, depth):
 
 
 def check_remote_add_mirror(args):
-    """Deny `git remote add --mirror[=push]`, which sets remote.<name>.mirror."""
+    """Gate `git remote add --mirror[=push]`, which sets remote.<name>.mirror."""
     positional = [a for a in args if not a.startswith("-")]
     if positional[:1] != ["add"]:
         return

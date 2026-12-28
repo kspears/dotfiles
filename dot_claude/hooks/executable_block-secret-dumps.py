@@ -30,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name, deny,
-    is_env_file, lead_index, read_payload,
+    WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
+    lead_index, read_payload,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -244,7 +244,7 @@ def ps_shows_environment(argvs, depth: int = 0) -> bool:
         lead = lead_index(argv)
         if lead == len(argv):
             continue
-        wrapped = command_name(argv[lead]) in WRAPPERS
+        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
         exec_checked = False  # only the first tool word can be the command
         for i in range(lead, len(argv)):
             tool = command_name(argv[i])
@@ -292,6 +292,9 @@ READERS = {"cat", "bat", "batcat", "less", "more", "head", "tail", "tac", "nl", 
 # it (`-e`, `-f`, also attached as in `-eTOKEN`).
 SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
 PATTERN_LONG = {"--regexp", "--file", "--expression", "--from-file"}
+# Words that can come before a command: `then cat .env`, `{ cat .env; }`. (`time` is
+# a wrapper, which the reader scan already looks past, options and all.)
+RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 # Options under which a searcher or diff prints no line of the file: a count, file
 # names, or only an exit status. Each tool's own, since a letter can mean something
 # else elsewhere (`diff -c` prints a context diff, `rg -L` follows links).
@@ -318,10 +321,14 @@ def prints_secret_file(argvs) -> bool:
     """A reader as the command, or after a wrapper (`sudo cat .env`), with a secret
     file among its arguments."""
     for argv in argvs:
-        lead = command_index(argv)
+        start = 0
+        while start < len(argv) and argv[start] in RESERVED:
+            start += 1
+        argv = argv[start:]
+        lead = lead_index(argv)
         if lead == len(argv):
             continue
-        wrapped = command_name(argv[lead]) in WRAPPERS
+        wrapped = command_name(argv[lead]) in WRAPPERS | {"ssh"}
         for i in range(lead, len(argv)):
             reader = command_name(argv[i])
             if reader in READERS and (i == lead or wrapped):
@@ -360,10 +367,11 @@ def redirects_secret_file(text: str) -> bool:
 
 # --- systemctl show (text-based) ---------------------------------------------------
 # The words after `systemctl show`, to the end of the command: through the `&` of a
-# redirection (`2>&1`, `&>file`), and up to a comment, whose words are no options.
+# redirection (`2>&1`, `&>file`), and up to a comment, whose words are no options, or
+# to a substitution, which is read as a command of its own.
 # Line continuations are joined before it is used.
 SYSTEMCTL_SHOW = re.compile(
-    r"\bsystemctl\s+show\b((?:[^\n;&|)`#]|(?<=\S)#|(?<=>)&|&(?=>))*)", re.I)
+    r"\bsystemctl\s+show\b((?:[^\n;&|()`#]|(?<=\S)#|(?<=>)&|&(?=>))*)", re.I)
 # Options that take no value and choose no property.
 SYSTEMCTL_PLAIN_OPTIONS = {"--no-pager", "--value", "--user", "--system", "--full",
                            "-l", "--all", "-a", "-q", "--quiet"}
@@ -487,12 +495,9 @@ TEXT_RULES = [
         "op-service-account` (no -w).",
     ),
     (
-        # ssh and env as words of their own: not `~/.ssh/config`, `--env-file`,
-        # `.env` or `env.sh`. `env <program>` runs the program and prints nothing.
         head_then_tail(
-            re.compile(r"(?<![\w.-])ssh(?![\w./-])", re.I),
-            re.compile(r"(?<![\w.-])(?:printenv\b|env\b(?![.\-/])(?![ \t]+[A-Z_./~]))"
-                       r"(?!\s*[A-Z_]+=)", re.I),
+            re.compile(r"\bssh\b", re.I),
+            re.compile(r"\b(?:printenv|env)\b(?!\s*[A-Z_]+=)", re.I),
             re.compile(r"[|;&]"),
         ),
         "Remote `printenv` or bare `env` over ssh lists the remote shell's "
