@@ -8,6 +8,7 @@ sys.path.insert(0, HOOKS_DIR)
 sys.dont_write_bytecode = True  # keep _hookio's bytecode out of the source tree
 from _hookio import command_argvs  # noqa: E402
 
+
 class NestedArgvTest(unittest.TestCase):
     def test_commands_inside_another_commands_argument_are_marked_nested(self):
         cases = {

@@ -740,6 +740,14 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
                 self.assertDenied(command, cwd=self.main, mentions="'main'")
                 self.assertDenied(command, cwd=self.main, mentions="'main'", ask=True)
 
+    def test_a_tilde_after_dash_c_is_not_expanded(self):
+        # The hook hands `~/main` to git as it is; git finds no such directory and
+        # the commit is allowed, as it always has been.
+        self.assertDenied(f"git -C {self.main} commit -m msg")
+        res = run_hook(HOOK, bash_payload("git -C ~/main commit -m msg", self.feature),
+                       env={**GIT_ENV, "HOME": self.tmp})
+        self.assertTrue(res.allowed, res.stdout + res.stderr)
+
     def test_a_cd_to_a_directory_that_cannot_be_entered_is_not_followed(self):
         shut = os.path.join(self.tmp, "shut")
         os.makedirs(shut)
@@ -876,17 +884,8 @@ class StagedDeletionTest(GitSafetyTestCase):
 
 
 class DestructiveFixesTest(GitSafetyTestCase):
-    def test_truncate_and_mkfs_as_a_searched_word_are_allowed(self):
-        for command in (
-            "grep truncate notes.md",
-            "grep -rn 'truncate' src/ | head",
-            "git log --oneline | grep -i truncate",
-            "rg -n mkfs docs/",
-            "if grep -q mkfs.ext4 setup.sh; then echo found; fi",
-            "python3 -c 'f.truncate(0)'",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowedBothWays(command)
+    def test_truncate_inside_another_word_is_allowed(self):
+        self.assertAllowedBothWays("python3 -c 'f.truncate(0)'")
 
     def test_truncate_and_mkfs_as_a_command_still_block(self):
         for command in (
@@ -906,6 +905,11 @@ class DestructiveFixesTest(GitSafetyTestCase):
             "eval truncate -s 0 app.log",
             "grep -l ERROR *.log | xargs truncate -s 0",
             "grep -q x notes.md && truncate -s 0 notes.md",
+            # As any word, a text search's included: the hook does not tell a word
+            # that is searched for from one that is run.
+            "grep truncate notes.md",
+            "git log --oneline | grep -i truncate",
+            "# don't wait\ngrep -q x f.txt & truncate -s 0 app.log",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="truncate")
@@ -918,6 +922,7 @@ class DestructiveFixesTest(GitSafetyTestCase):
             "find /dev -name sdb1 -exec mkfs.ext4 {} ;",
             "docker run --privileged image mkfs.ext4 /dev/sdb1",
             "grep -q sdb1 /proc/partitions && mkfs.ext4 /dev/sdb1",
+            "rg -n mkfs docs/",
         ):
             with self.subTest(command=command):
                 self.assertDenied(command, mentions="mkfs")
@@ -941,16 +946,17 @@ class DestructiveFixesTest(GitSafetyTestCase):
                 self.assertDenied(command, mentions="dd")
                 self.assertDenied(command, mentions="dd", ask=True)
 
-    def test_git_clean_dry_run_is_allowed(self):
-        for command in ("git clean -n", "git clean -nfd", "git clean -fd -n",
-                        "git clean -fdx --dry-run", "git clean -n -x -f"):
-            with self.subTest(command=command):
-                self.assertAllowedBothWays(command)
+    def test_git_clean_with_force_is_gated_even_as_a_dry_run(self):
+        self.assertAllowedBothWays("git clean -n")
         for command in (
             "git clean -fd", "git clean -f -x", "git clean -ffdx",
-            # An `n` that is not git clean's own -n: -e's pattern, another command's option.
-            "git clean -fd -e.env", "git clean -fdx -enode_modules", "git clean -fd -e notes",
-            "git clean -fde nightly", "git clean -fd --exclude nightly",
+            # The hook does not read -n: a word of that shape can be -e's pattern,
+            # another command's option, or part of a comment.
+            "git clean -nfd", "git clean -fd -n", "git clean -fdx --dry-run",
+            "git clean -fd  # previewed with -n first",
+            "git clean -fdx  # after checking --dry-run",
+            "# don't wait\ngit clean -fd & echo -n hi",
+            "git clean -fd -e.env", "git clean -fd -e notes",
             "sudo -n git clean -fdx", "nice -n 10 git clean -fd",
             "ls | xargs -n1 -I{} git -C {} clean -fdx", "git clean -fd -- -n",
         ):

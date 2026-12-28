@@ -422,63 +422,57 @@ HEREDOC_BODIES = [
      "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
 ]
 
+# A text search's pattern and a commit message are read like any other text: the
+# hook does not tell a word that is data from one that is run.
+PATTERNS_AND_MESSAGES = [
+    ("grep -rn 'systemctl show' docs/", "systemctl show"),
+    ("rg 'op read' -g '*.md'", "op read"),
+    ("grep -n \"ansible-vault view\" Makefile", "ansible-vault view"),
+    ("grep -rn '/proc/self/environ' src/", "/proc/<pid>/environ"),
+    ("if grep -q 'systemctl show' deploy.sh; then echo found; fi", "systemctl show"),
+    ("git commit -m 'Stop using systemctl show in the health check'", "systemctl show"),
+    ("git add -A && git commit -m\"drop systemctl show\"", "systemctl show"),
+    ("git commit -m \"$(cat <<'EOF'\nDrop systemctl show\n\nIt printed Environment.\nEOF\n)\"",
+     "systemctl show"),
+    # A quote in a comment or a here-document body hides nothing that follows it.
+    ("# config check (grep doesn't show it)\nsystemctl show nginx\n# that's all", "systemctl show"),
+    ("cat > n.md <<'EOF'\ngrep doesn't help\nEOF\nsystemctl show nginx\n# it's done", "systemctl show"),
+    ("# note; git commit -m 'wip\nsystemctl show nginx\n# that's all", "systemctl show"),
+    ("grep 'it's' notes.md; systemctl show nginx", "systemctl show"),
+    ("git commit -m 'isn't; systemctl show nginx", "systemctl show"),
+    # After `--` the first word is the pattern, so the next one is the file.
+    ("grep -- -x /proc/self/environ", "/proc/<pid>/environ"),
+    # A sed script or jq filter can name a file to read, so it is not a pattern.
+    ("sed -n '1r /proc/self/environ' notes.txt", "/proc/<pid>/environ"),
+    ("jq '.[] | select(.cmd == \"systemctl show\")' log.json", "systemctl show"),
+    ("grep -rn foo docs/; systemctl show nginx", "systemctl show"),
+    ("grep PATTERN /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep -r '' /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep -f patterns.txt /proc/self/environ", "/proc/<pid>/environ"),
+    ("grep -e KEY /proc/self/environ", "/proc/<pid>/environ"),
+    ("sed -n p /proc/1/environ", "/proc/<pid>/environ"),
+    ("grep \"$(op read op://vault/item/field)\" notes.md", "op read"),
+    ("grep \"`op read op://vault/item/field`\" notes.md", "op read"),
+    ("grep foo <(systemctl show nginx)", "systemctl show"),
+    ("grep foo notes.md && op read op://vault/item/field", "op read"),
+    ("grep foo notes.md | ssh web1 env", "printenv"),
+    ("echo 'systemctl show nginx' | sh", "systemctl show"),
+    ("ssh web1 \"grep foo notes.md; systemctl show nginx\"", "systemctl show"),
+    ("git commit -m \"$(systemctl show nginx)\"", "systemctl show"),
+    ("git commit -m \"`op read op://vault/item/field`\"", "op read"),
+    # The shell runs what an unquoted here-document holds.
+    ("git commit -m \"$(cat <<EOF\nkey $(op read op://vault/item/field)\nEOF\n)\"",
+     "op read"),
+    ("git commit -m msg && systemctl show nginx", "systemctl show"),
+    ("git commit -m 'msg'; ssh web1 env", "printenv"),
+    ("git commit -F /proc/self/environ", "/proc/<pid>/environ"),
+    ("git log -m 'x' && ansible-vault view vault.yml", "ansible-vault view"),
+    ("echo commit -m; systemctl show nginx", "systemctl show"),
+]
+
 # Text that names a command without running it, each kind with the plain dump next
 # to it that must still be denied: (allowed commands, [(denied command, mentions)]).
 TEXT_NOT_COMMANDS = {
-    "the pattern a searcher is given": (
-        [
-            "grep -rn 'systemctl show' docs/",
-            "rg 'op read' -g '*.md'",
-            "grep -n \"ansible-vault view\" Makefile",
-            "git log --oneline | grep 'kubectl get secret db -o yaml'",
-            "grep -e 'op item get' -e 'op read' notes.md",
-            "grep -rn '/proc/self/environ' src/",
-            "if grep -q 'systemctl show' deploy.sh; then echo found; fi",
-            "grep -- 'systemctl show' notes.md",
-        ],
-        [
-            # After `--` the first word is the pattern, so the next one is the file.
-            ("grep -- -x /proc/self/environ", "/proc/<pid>/environ"),
-            # A sed script or jq filter can name a file to read, so it is not a pattern.
-            ("sed -n '1r /proc/self/environ' notes.txt", "/proc/<pid>/environ"),
-            ("jq '.[] | select(.cmd == \"systemctl show\")' log.json", "systemctl show"),
-            ("grep -rn foo docs/; systemctl show nginx", "systemctl show"),
-            ("grep PATTERN /proc/1/environ", "/proc/<pid>/environ"),
-            ("grep -r '' /proc/1/environ", "/proc/<pid>/environ"),
-            ("grep -f patterns.txt /proc/self/environ", "/proc/<pid>/environ"),
-            ("grep -e KEY /proc/self/environ", "/proc/<pid>/environ"),
-            ("sed -n p /proc/1/environ", "/proc/<pid>/environ"),
-            ("grep \"$(op read op://vault/item/field)\" notes.md", "op read"),
-            ("grep \"`op read op://vault/item/field`\" notes.md", "op read"),
-            ("grep foo <(systemctl show nginx)", "systemctl show"),
-            ("grep foo notes.md && op read op://vault/item/field", "op read"),
-            ("grep foo notes.md | ssh web1 env", "printenv"),
-            ("echo 'systemctl show nginx' | sh", "systemctl show"),
-            ("ssh web1 \"grep foo notes.md; systemctl show nginx\"", "systemctl show"),
-        ],
-    ),
-    "the message of a git commit": (
-        [
-            "git commit -m 'Stop using systemctl show in the health check'",
-            "git commit -am \"Document op read and ansible-vault view\"",
-            "git commit --message='ssh web1 env was the leak'",
-            "git -C repo commit -m 'no more cat /proc/1/environ' -m 'or kubectl get secret db -o yaml'",
-            "git add -A && git commit -m\"drop systemctl show\"",
-            "git commit -m \"$(cat <<'EOF'\nDrop systemctl show\n\nIt printed Environment.\nEOF\n)\"",
-        ],
-        [
-            ("git commit -m \"$(systemctl show nginx)\"", "systemctl show"),
-            ("git commit -m \"`op read op://vault/item/field`\"", "op read"),
-            # The shell runs what an unquoted here-document holds.
-            ("git commit -m \"$(cat <<EOF\nkey $(op read op://vault/item/field)\nEOF\n)\"",
-             "op read"),
-            ("git commit -m msg && systemctl show nginx", "systemctl show"),
-            ("git commit -m 'msg'; ssh web1 env", "printenv"),
-            ("git commit -F /proc/self/environ", "/proc/<pid>/environ"),
-            ("git log -m 'x' && ansible-vault view vault.yml", "ansible-vault view"),
-            ("echo commit -m; systemctl show nginx", "systemctl show"),
-        ],
-    ),
     "systemctl show naming the properties it prints": (
         [
             "systemctl show -p ActiveState nginx",
@@ -494,6 +488,8 @@ TEXT_NOT_COMMANDS = {
             "systemctl show -p ActiveState nginx\ngrep Environment notes.md",
             "systemctl show --no-pager -pActiveState \\\n  -p SubState nginx 2>/dev/null",
             "# don't restart\nsystemctl show -p ActiveState 'web'",
+            "systemctl show -p ActiveState nginx  # narrow",
+            "systemctl show -p ActiveState 'my #unit'",
             "ssh web1 \"systemctl show -p ActiveState 'nginx.service'\" -p 2222",
         ],
         [
@@ -534,6 +530,13 @@ TEXT_NOT_COMMANDS = {
             ("systemctl show -p ActiveState $(hostname) \\\n  -p Environment", "systemctl show"),
             ("systemctl show -p ActiveState a; systemctl show b", "systemctl show"),
             ("systemctl show -p ActiveState a && ssh web1 'systemctl show b'", "systemctl show"),
+            # A comment's words are no options, and a `#` inside a word starts none.
+            ("systemctl show nginx  # use -p ActiveState to narrow", "systemctl show"),
+            ("systemctl show nginx # -p ActiveState", "systemctl show"),
+            ("systemctl show nginx\t# -p ActiveState", "systemctl show"),
+            ("systemctl show -p ActiveState nginx '#' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState 'a #b' -p Environment", "systemctl show"),
+            ("systemctl show -p ActiveState nginx#1 -p Environment", "systemctl show"),
             # A -p that belongs to another command says nothing about this one.
             ("ssh web1 'systemctl show nginx' -p 2222", "systemctl show"),
             ("echo \"$(systemctl show nginx)\" -p x", "systemctl show"),
@@ -590,13 +593,14 @@ class TextThatRunsNothingTest(unittest.TestCase):
                 self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
                 self.assertIn(mentions, res.reason)
 
-    def test_unbalanced_quotes_drop_no_words(self):
-        res = run_hook(HOOK, bash_payload("grep 'it's' notes.md; systemctl show nginx"))
-        self.assertTrue(res.denied, res.stdout + res.stderr)
-        res = run_hook(HOOK, bash_payload("git commit -m 'isn't; systemctl show nginx"))
-        self.assertTrue(res.denied, res.stdout + res.stderr)
+    def test_a_pattern_or_message_is_read_like_any_text(self):
+        for command, mentions in PATTERNS_AND_MESSAGES:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn(mentions, res.reason)
 
-    def test_dropping_words_stays_linear_on_long_commands(self):
+    def test_text_rules_stay_linear_on_long_commands(self):
         for label, command in (
             ("patterns", "grep " + "'a b' " * 40000),
             ("messages", "git commit " + "-m x " * 40000),

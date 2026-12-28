@@ -31,8 +31,8 @@ exception: a line that begins with its one `cd /absolute/path` is judged there
 commit is always judged by the branch checked out when the hook runs.
 
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
-global options (`git -C /path commit`) don't slip past. Fails OPEN on
-malformed input or git errors — a spurious block is worse than a missed edge case.
+global options (`git -C /path commit`) don't slip past. Fails OPEN on malformed
+input or git errors — a spurious block is worse than a missed edge case.
 """
 import fnmatch
 import functools
@@ -44,8 +44,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, allow, bash_command, command_argvs, command_index, command_name,
-    quoted_substitutions, read_payload,
+    RESERVED, allow, bash_command, command_argvs, command_name, quoted_substitutions,
+    read_payload,
 )
 from _hookio import ask as _ask  # noqa: E402
 from _hookio import deny as _deny  # noqa: E402
@@ -84,8 +84,6 @@ BLOCK_WORDS = RESERVED | {"}", "for", "case", "select", "function", "coproc",
                           "fi", "done", "esac"}
 # A git command aimed at a repository other than the one its directory is in.
 OTHER_REPOSITORY = re.compile(r"--git-dir|--work-tree|GIT_DIR=|GIT_WORK_TREE=")
-# Commands whose words are patterns and file names, never a command to run.
-TEXT_SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag"}
 
 # The only variables the hook's own git calls take from the command it is judging:
 # those that decide which config git reads. Any other could make git run something
@@ -253,13 +251,14 @@ def start_dir(envelope) -> str:
 
 
 def resolve_repo(repo_c, start: str) -> str:
-    """The directory a git command runs in: its -C, read from the directory of the
-    `cd` the line begins with when followable() follows it, and otherwise from
-    `start`, as it was before the hook followed any `cd`. A -C the hook can't read or that isn't there, and a
-    missing `start`, are returned as they are: the hook's own git call fails there
-    and the commit is allowed, as it always has been."""
-    path = RUNS_IN or start
-    return os.path.join(path, os.path.expanduser(repo_c)) if repo_c else path
+    """The directory a git command runs in: its -C, or without one the directory
+    the line starts in. On a line followable() follows, both are read from the
+    directory of the `cd` it begins with. A -C the hook can't read or that isn't
+    there is returned as it is: the hook's own git call fails there and the commit
+    is allowed, as it always has been."""
+    if RUNS_IN:
+        return os.path.join(RUNS_IN, repo_c) if repo_c else RUNS_IN
+    return repo_c or start
 
 
 def run_git(repo: str, *args, env=None):
@@ -811,32 +810,6 @@ def strip_message_args(tokens):
     return out
 
 
-def searches_text(toks) -> bool:
-    """True if toks is a search for text, whose words are patterns and file names and
-    never a command to run: `grep truncate notes.md`."""
-    i = command_index(toks)
-    return i < len(toks) and command_name(toks[i]) in TEXT_SEARCHERS
-
-
-def clean_dry_run(args) -> bool:
-    """True if `git clean`'s own arguments ask for a dry run. Only they are read (not
-    the `-n` of a `sudo -n` before git), and -e's pattern is no option: `-e.env`."""
-    it = iter(args)
-    for arg in it:
-        if arg == "--":
-            break
-        if arg == "--dry-run":
-            return True
-        if arg == "--exclude":
-            next(it, None)
-        letters, pattern, attached = short_letters(arg).partition("e")
-        if "n" in letters:
-            return True
-        if pattern and not attached:
-            next(it, None)
-    return False
-
-
 def check_destructive(tokens):
     toks = strip_message_args(tokens)
 
@@ -857,8 +830,8 @@ def check_destructive(tokens):
         deny("`dd` writing to a block device (of=/dev/*) is disabled without approval.")
 
     # truncate / mkfs as any word, since `sudo`, `xargs`, `find -exec` and a container
-    # exec run it too; but not as a word of a text search
-    for t in () if searches_text(toks) else toks:
+    # exec run it too
+    for t in toks:
         base = command_name(t)
         if base == "mkfs" or base.startswith("mkfs."):
             deny("`mkfs` (filesystem creation) is disabled without approval.")
@@ -866,12 +839,12 @@ def check_destructive(tokens):
             gate("`truncate` can zero out files.")
 
     # git reset --hard / git clean -fd
-    sub, _, sub_args, _ = parse_git(toks)
+    sub = parse_git(toks)[0]
     if sub == "reset" and "--hard" in toks:
         gate("`git reset --hard` discards uncommitted changes for good.")
     if sub == "clean":
         flags = [x for x in toks if x.startswith("-")]
-        if has_force(flags) and not clean_dry_run(sub_args) and any(
+        if has_force(flags) and any(
             ("d" in short_letters(f) or "x" in short_letters(f)) for f in flags
         ):
             gate("`git clean -fd/-fx` deletes untracked files for good.")

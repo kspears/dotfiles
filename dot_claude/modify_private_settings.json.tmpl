@@ -280,10 +280,10 @@ managed["autoMode"] = {
         "resources with no cap; releases to users (TestFlight, App Store, packages, images, "
         "tags); and " + GATES + ". These need the user's explicit request.",
     ],
-    # No `rm -rf` entry: git-safety.py asks the user about every one.
     "soft_deny": [
         "$defaults",
         "Bash(ansible-vault decrypt:*) — avoid routine decryption without review",
+        "Bash(rm -rf:*) — recursive force delete needs the user's approval",
     ],
 }
 {{ end -}}

@@ -86,8 +86,9 @@ def check_git_safety(profile: str, settings: dict) -> None:
     bash = [g for g in settings["hooks"]["PreToolUse"] if g.get("matcher") == "Bash"]
     if [h["command"] for g in bash for h in g["hooks"]].count(found[0]) != 1:
         sys.exit("git-safety.py should be a PreToolUse hook on Bash")
-    if profile != "work" and any("rm -rf" in e for e in settings["autoMode"]["soft_deny"]):
-        sys.exit("autoMode.soft_deny should leave `rm -rf` to git-safety.py, which asks")
+    if profile != "work" and not any("rm -rf" in e for e in settings["autoMode"]["soft_deny"]):
+        sys.exit("autoMode.soft_deny should keep its `rm -rf` entry: git-safety.py does not "
+                 "judge a command it cannot split into words")
 
 
 def check_auto_mode(profile: str, empty: dict, merged: dict) -> None:

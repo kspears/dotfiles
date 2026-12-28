@@ -31,7 +31,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
     WRAPPERS, allow, bash_command, command_argvs, command_index, command_name, deny,
-    is_env_file, lead_index, quoted_substitutions, read_payload,
+    is_env_file, lead_index, read_payload,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -331,14 +331,6 @@ def prints_secret_file(argvs) -> bool:
     return False
 
 
-def pattern_from_option(args) -> bool:
-    """True if an option gives a searcher its pattern, so no operand is one."""
-    return any(
-        a.split("=", 1)[0] in PATTERN_LONG if a.startswith("--")
-        else a.startswith("-") and ("e" in a or "f" in a)
-        for a in args)
-
-
 def operands(reader: str, args) -> list:
     """The file operands of a reader that prints file content: none under a quiet
     option or `sed -i`, and a searcher's pattern left out
@@ -354,7 +346,9 @@ def operands(reader: str, args) -> list:
             for a in options):
         return []
     words = [a for a in args if not a.startswith("-")]
-    if reader in SEARCHERS and not pattern_from_option(args):
+    if reader in SEARCHERS and not (
+            any(a.split("=", 1)[0] in PATTERN_LONG for a in options)
+            or any("e" in s or "f" in s for s in short)):
         words = words[1:]
     return words
 
@@ -364,107 +358,12 @@ def redirects_secret_file(text: str) -> bool:
     return any(is_secret_file(m.group(2)) for m in INPUT_REDIRECT.finditer(text))
 
 
-# --- words that are only ever data ----------------------------------------------
-# The text rules read the whole command line, so they also fire on text that names a
-# command without running it. Two kinds of word are plain data and are taken out
-# first: the pattern a text search is given (`grep 'systemctl show' notes.md`) and
-# the message of a `git commit`. A `sed` script or `jq` filter is not one: it can
-# name a file to read (`sed 1r FILE`) or the environment (`jq env`).
-#
-# One redirection, shell word (quoted parts included), or character that ends a
-# simple command.
-SHELL_TOKEN = re.compile(
-    r"""(?P<redirect>\d*(?:&>>?|>>?&?|<&?)\d*-?)"""
-    r"""|(?P<word>(?:[^\s;&|()<>`'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)"""
-    r"""|(?P<end>[;&|()`\n])""", re.S)
-DATA_HINT = re.compile(r"\b(?:e?grep|fgrep|rg|ag|commit)\b")
-TEXT_SEARCHERS = SEARCHERS - {"sed", "jq"}
-PATTERN_OPTS = {"-e", "--regexp", "--expression"}
-MESSAGE_OPT = re.compile(r"--message|-[a-zA-Z]*m")
-MESSAGE_ATTACHED = re.compile(r"--message=.*|-[a-zA-Z]*m.+", re.S)
-# A here-document whose delimiter is not quoted: the shell runs the `$(...)` in its
-# body, which quoted_substitutions() does not look for.
-EXPANDED_HEREDOC = re.compile(r"<<-?[ \t]*[A-Za-z_]")
-
-
-def simple_commands(cmd: str):
-    """The words of each simple command on the command line, each as
-    (word, start, end), without redirections and the files they name. Commands
-    inside another command's quoted argument are not split out."""
-    words, target = [], False
-    for m in SHELL_TOKEN.finditer(cmd):
-        if m["end"]:
-            if words:
-                yield words
-            words, target = [], False
-        elif m["redirect"]:
-            # `2>&1` names its target itself; after `>` or `2>` it is the next word.
-            target = not (m["redirect"][-1].isdigit() or m["redirect"].endswith("-"))
-        elif target:
-            target = False
-        else:
-            words.append((m["word"], m.start(), m.end()))
-    if words:
-        yield words
-
-
-def unquoted(word: str) -> str:
-    if not any(c in word for c in "'\"\\"):
-        return word  # also keeps shlex, which is slow on one very long word, off it
-    try:
-        parts = shlex.split(word)
-    except ValueError:
-        return word
-    return parts[0] if parts else ""
-
-
-def data_spans(words):
-    """(start, end) of the words of one simple command that are data: a text
-    search's pattern, or a `git commit` message."""
-    plain = [unquoted(w) for w, _, _ in words]
-    lead = command_index(plain)
-    if lead >= len(plain):
-        return
-    name = command_name(plain[lead])
-    args = range(lead + 1, len(plain))
-    if name in TEXT_SEARCHERS:
-        if pattern_from_option(plain[lead + 1:]):
-            # The pattern comes from an option: only the word after -e is one.
-            chosen = [i for i in args if plain[i - 1] in PATTERN_OPTS]
-        else:
-            # The first operand; after `--` that is the next word, dash or not.
-            options_end = plain.index("--", lead + 1) if "--" in plain[lead + 1:] else len(plain)
-            chosen = ([i for i in range(lead + 1, options_end) if not plain[i].startswith("-")]
-                      or [i for i in (options_end + 1,) if i < len(plain)])[:1]
-    elif name == "git" and "commit" in plain[lead + 1:]:
-        after = range(plain.index("commit", lead + 1) + 1, len(plain))
-        chosen = [i for i in after if (MESSAGE_OPT.fullmatch(plain[i - 1])
-                                       or MESSAGE_ATTACHED.fullmatch(plain[i]))
-                  and not EXPANDED_HEREDOC.search(words[i][0])]
-    else:
-        return
-    for i in chosen:
-        yield words[i][1], words[i][2]
-
-
-def without_data_words(cmd: str) -> str:
-    """cmd with each data word replaced by `_`. A `$(...)` or backtick substitution
-    inside one still runs, so its text is kept."""
-    if not DATA_HINT.search(cmd):
-        return cmd
-    out, kept = [], 0
-    for words in simple_commands(cmd):
-        for start, end in data_spans(words):
-            ran = "".join(f" $({inner})" for inner in quoted_substitutions(cmd[start:end]))
-            out += [cmd[kept:start], "_", ran]
-            kept = end
-    return "".join(out) + cmd[kept:]
-
-
 # --- systemctl show (text-based) ---------------------------------------------------
 # The words after `systemctl show`, to the end of the command: through the `&` of a
-# redirection (`2>&1`, `&>file`). Line continuations are joined before it is used.
-SYSTEMCTL_SHOW = re.compile(r"\bsystemctl\s+show\b((?:[^\n;&|)`]|(?<=>)&|&(?=>))*)", re.I)
+# redirection (`2>&1`, `&>file`), and up to a comment, whose words are no options.
+# Line continuations are joined before it is used.
+SYSTEMCTL_SHOW = re.compile(
+    r"\bsystemctl\s+show\b((?:[^\n;&|)`#]|(?<=\S)#|(?<=>)&|&(?=>))*)", re.I)
 # Options that take no value and choose no property.
 SYSTEMCTL_PLAIN_OPTIONS = {"--no-pager", "--value", "--user", "--system", "--full",
                            "-l", "--all", "-a", "-q", "--quiet"}
@@ -496,7 +395,8 @@ def systemctl_shows_environment(text: str) -> bool:
         if not all(names_safe_properties(args) for args in readings):
             return True
         # Where the words stop short of the line's end (a substitution, a `;` inside
-        # a quoted name), a selector may follow that the reading above did not see.
+        # a quoted name, a `#` that is not a comment after all), a selector may
+        # follow that the reading above did not see.
         line_end = text.find("\n", m.end())
         if "environment" in text[m.end():len(text) if line_end < 0 else line_end].lower():
             return True
@@ -639,21 +539,13 @@ def main() -> None:
     if not cmd:
         allow()
 
-    # The text rules read the command line without its data words. Also match the
-    # shell-unquoted text, so quoting (`-o 'json'`, `/proc/self/env"iron"`) can't
-    # hide a command from patterns written plain.
+    # Also match the shell-unquoted text, so quoting (`-o 'json'`,
+    # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
     texts = [cmd]
     try:
-        words = shlex.split(cmd)
-        text = without_data_words(cmd)
-        if text != cmd:
-            texts = [text]
-            words = shlex.split(text)
-        texts.append(" ".join(words))
+        texts.append(" ".join(shlex.split(cmd)))
     except ValueError:
-        # Unbalanced quotes: match the raw text only. Where cmd itself has them, its
-        # words can't be told apart, so none is dropped.
-        pass
+        pass  # unbalanced quotes: match the raw text only
 
     for matches, reason in TEXT_RULES:
         if any(matches(t) for t in texts):
