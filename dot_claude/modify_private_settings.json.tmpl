@@ -47,7 +47,7 @@ def agent_status(state):
 #
 # git-safety.py denies what it catches. At home --ask makes it ask the user about
 # what they may approve (a force-push, `git reset --hard`, `rm -rf`); committing to a
-# default branch, staging a secret, mkfs and dd to a device are denied everywhere.
+# default branch, staging a secret, mkfs and dd to a disk are denied everywhere.
 git_safety = command("git-safety.py{{ if ne .machine "work" }} --ask{{ end }}")
 hooks = {
     "PreToolUse": [

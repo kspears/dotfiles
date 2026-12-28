@@ -380,7 +380,7 @@ QUOTE_OR_ESCAPE = re.compile(r"""\\.|['"]""", re.S)
 
 def systemctl_shows_environment(text: str) -> bool:
     """`systemctl show`, unless it names the properties to print and none of them is
-    an Environment one: `systemctl show -p ActiveState,SubState nginx` is how a
+    an Environment or credential one: `systemctl show -p ActiveState,SubState nginx` is how a
     unit's state is read. A property list the hook can't read, such as a variable
     (`-p "$PROPS"`), counts as one that may name it.
 

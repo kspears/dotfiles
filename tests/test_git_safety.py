@@ -643,7 +643,7 @@ class CommitOnMainFixesTest(GitSafetyTestCase):
         self.assertDenied(f"cd {self.tmp} && git -C main commit -m 'msg'", mentions="'main'")
         # A directory the hook can't read is judged by where the command line starts.
         self.assertDenied('cd "$REPO" && git commit -m msg', cwd=self.main, mentions="'main'")
-        # One that doesn't exist yet is judged by the repository around it.
+        # So is a `cd` that is not at the head of the line.
         self.assertDenied("mkdir -p new/dir && cd new/dir && git commit -m msg",
                           cwd=self.main, mentions="'main'")
 
