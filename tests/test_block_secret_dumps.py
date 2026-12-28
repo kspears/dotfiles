@@ -387,47 +387,44 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
+# A here-document's body is read as commands, whatever it feeds: the hook does not
+# tell text written to a file from a script.
+HEREDOC_BODIES = [
+    ("cat > runbook.md <<'EOF'\nRestart it, then run systemctl show nginx\nEOF", "systemctl show"),
+    ("cat >> notes.md <<EOF\nNever run systemctl show on the gateway.\nEOF\nls", "systemctl show"),
+    ("tee docs/secrets.md <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
+    ("cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
+     "git commit -F /tmp/msg.txt", "systemctl show"),
+    ("cat > notes.md <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
+    # A multi-line substitution on the header line runs before the body starts.
+    ("cat > a.txt <<'EOF' && out=$(\n  systemctl show nginx\n)\nbody\nEOF", "systemctl show"),
+    ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
+    ("ssh web1 <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
+    ("cat <<'EOF' | sh\nansible-vault view vault.yml\nEOF", "ansible-vault view"),
+    ("sudo tee /etc/cron.d/x <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
+    ("cat > notes.md <<EOF\n$(op read op://vault/item/field)\nEOF", "op read"),
+    ("cat > notes.md <<'EOF'\ntext\nEOF\nsystemctl show nginx", "systemctl show"),
+    ("cat > notes.md <<'EOF' && cat .env\ntext\nEOF", "holds secrets"),
+    ("cat > copy.txt <<'EOF' < .env\ntext\nEOF", "holds secrets"),
+    # A backslash at the end of a body line, or of a comment, does not join the
+    # closing line to it: the commands after it are not part of a later body.
+    ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nsystemctl show nginx\n"
+     "cat > b.txt <<'EOF'\nhi\nEOF", "systemctl show"),
+    ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+     "holds secrets"),
+    ("cat > a.txt <<'EOF' # note \\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
+     "holds secrets"),
+    # A file that is written and then run.
+    ("cat > dump.sh <<'EOF'\nsystemctl show nginx\nEOF\nbash dump.sh", "systemctl show"),
+    ("cat > /tmp/d.sh <<'EOF'\ncat /proc/1/environ\nEOF\nchmod +x /tmp/d.sh; /tmp/d.sh",
+     "/proc/<pid>/environ"),
+    ("cat > msg.txt <<'EOF'\nansible-vault view vault.yml\nEOF\n"
+     "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
+]
+
 # Text that names a command without running it, each kind with the plain dump next
 # to it that must still be denied: (allowed commands, [(denied command, mentions)]).
 TEXT_NOT_COMMANDS = {
-    "a here-document that only writes a file": (
-        [
-            "cat > runbook.md <<'EOF'\nsystemctl show nginx\ncat /proc/1/environ\n"
-            "ssh web1 env\nop read op://vault/item/field\nansible-vault view vault.yml\n"
-            "kubectl get secret db -o yaml\nps eww\ncat .env\nEOF",
-            "cat >> notes.md <<EOF\nNever run systemctl show on the gateway.\nEOF\nls",
-            "tee docs/secrets.md <<'EOF'\nop item get login --fields password\nEOF",
-            "cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
-            "git commit -F /tmp/msg.txt",
-            # A continued line inside the body is still only text.
-            "cat > notes.md <<'EOF'\ncurl -s https://example.com \\\n  -H 'x: y'\n"
-            "systemctl show nginx\nEOF",
-        ],
-        [
-            ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
-            ("ssh web1 <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
-            ("cat <<'EOF' | sh\nansible-vault view vault.yml\nEOF", "ansible-vault view"),
-            ("sudo tee /etc/cron.d/x <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
-            ("cat > notes.md <<EOF\n$(op read op://vault/item/field)\nEOF", "op read"),
-            ("cat > notes.md <<'EOF'\ntext\nEOF\nsystemctl show nginx", "systemctl show"),
-            ("cat > notes.md <<'EOF' && cat .env\ntext\nEOF", "holds secrets"),
-            ("cat > copy.txt <<'EOF' < .env\ntext\nEOF", "holds secrets"),
-            # A backslash at the end of a body line, or of a comment, does not join the
-            # closing line to it: the commands after it are not part of a later body.
-            ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nsystemctl show nginx\n"
-             "cat > b.txt <<'EOF'\nhi\nEOF", "systemctl show"),
-            ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
-             "holds secrets"),
-            ("cat > a.txt <<'EOF' # note \\\nEOF\ncat .env\ncat > b.txt <<'EOF'\nhi\nEOF",
-             "holds secrets"),
-            # The file is named again, so the command line may run it.
-            ("cat > dump.sh <<'EOF'\nsystemctl show nginx\nEOF\nbash dump.sh", "systemctl show"),
-            ("cat > /tmp/d.sh <<'EOF'\ncat /proc/1/environ\nEOF\nchmod +x /tmp/d.sh; /tmp/d.sh",
-             "/proc/<pid>/environ"),
-            ("cat > msg.txt <<'EOF'\nansible-vault view vault.yml\nEOF\n"
-             "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
-        ],
-    ),
     "the pattern a searcher is given": (
         [
             "grep -rn 'systemctl show' docs/",
@@ -585,6 +582,13 @@ class TextThatRunsNothingTest(unittest.TestCase):
                     self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
                     self.assertTrue(res.reason.startswith(PREFIX), res.reason)
                     self.assertIn(mentions, res.reason)
+
+    def test_a_here_document_body_is_read_whatever_it_feeds(self):
+        for command, mentions in HEREDOC_BODIES:
+            with self.subTest(command=command):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
+                self.assertIn(mentions, res.reason)
 
     def test_unbalanced_quotes_drop_no_words(self):
         res = run_hook(HOOK, bash_payload("grep 'it's' notes.md; systemctl show nginx"))

@@ -30,7 +30,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    WRAPPERS, allow, bash_code, command_argvs, command_index, command_name, deny,
+    WRAPPERS, allow, bash_command, command_argvs, command_index, command_name, deny,
     is_env_file, lead_index, quoted_substitutions, read_payload,
 )
 
@@ -635,8 +635,7 @@ def main() -> None:
             if isinstance(path, str) and is_secret_file(path):
                 deny(READ_REASON, PREFIX)
         allow()
-    # A here-document that only writes a file holds text, not commands.
-    cmd = bash_code(payload)
+    cmd = bash_command(payload)
     if not cmd:
         allow()
 

@@ -959,36 +959,42 @@ class DestructiveFixesTest(GitSafetyTestCase):
                 self.assertAsked(command, mentions="git clean")
 
 
-class FileHeredocTest(GitSafetyTestCase):
-    """A here-document that only writes a file is text. Any other is still code."""
+class HeredocBodyTest(GitSafetyTestCase):
+    """A here-document's body is read as commands, whatever it feeds: the hook does
+    not tell text written to a file from a script."""
 
-    def test_text_written_to_a_file_is_allowed(self):
-        for command in (
-            "cat > notes.md <<'EOF'\nNever run rm -rf build here.\nrm -rf build\n"
-            "git push --force\ngit reset --hard\nEOF",
-            "cat >> docs/runbook.md <<EOF\ngit push --force origin main\nEOF\ngit status",
-            "cat <<'EOF' > cleanup.sh\n#!/bin/sh\nrm -rf \"$1\"\nEOF\nls -l",
-            # Named again only as the message file of a commit or a pull request.
-            "cat > /tmp/msg.txt <<'EOF'\nStop git push --force in CI\n\nrm -rf build ran too.\nEOF\n"
-            "git commit -F /tmp/msg.txt",
-            "cat > body.md <<'EOF'\ngit reset --hard is gated now\nEOF\n"
-            "gh pr create --title x --body-file body.md",
-            "mkdir -p docs && cat > docs/x.md <<'EOF'\ntruncate -s 0 app.log\nEOF",
-            "tee notes.md <<'EOF'\npsql -c 'DROP TABLE users'\nEOF",
-            "cat > notes.md <<'EOF'\nIt's `git push -f` that hurts.\nEOF\ngit status",
+    def test_text_written_to_a_file_is_gated_like_code(self):
+        for command, mentions in (
+            ("cat > notes.md <<'EOF'\nNever run rm -rf build here.\nEOF", "rm -rf"),
+            ("cat >> docs/runbook.md <<EOF\ngit push --force origin main\nEOF\ngit status",
+             "force-push"),
+            ("cat <<'EOF' > cleanup.sh\n#!/bin/sh\nrm -rf \"$1\"\nEOF\nls -l", "rm -rf"),
+            ("cat > /tmp/msg.txt <<'EOF'\nStop git push --force in CI\nEOF\n"
+             "git commit -F /tmp/msg.txt", "force-push"),
+            ("cat > body.md <<'EOF'\ngit reset --hard is gated now\nEOF\n"
+             "gh pr create --title x --body-file body.md", "git reset --hard"),
+            ("mkdir -p docs && cat > docs/x.md <<'EOF'\ntruncate -s 0 app.log\nEOF", "truncate"),
+            ("tee notes.md <<'EOF'\npsql -c 'DROP TABLE users'\nEOF", "DROP TABLE"),
+            # A multi-line substitution on the header line runs before the body starts.
+            ("cat > a.txt <<'EOF' && out=$(\n  git push --force\n)\nbody\nEOF", "force-push"),
         ):
             with self.subTest(command=command):
-                self.assertAllowedBothWays(command)
+                self.assertDenied(command, mentions=mentions)
+                self.assertAsked(command, mentions=mentions)
 
     def test_a_commit_between_two_here_documents_is_still_judged(self):
         main = make_repo(self.tmp, "main")
         seed(main)
-        command = ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ngit commit -m msg\n"
-                   "cat > b.txt <<'EOF'\nhi\nEOF")
-        self.assertDenied(command, cwd=main, mentions="'main'")
-        self.assertDenied(command, cwd=main, mentions="'main'", ask=True)
-        # A continued line inside the body is still only text.
-        self.assertAllowedBothWays("cat > notes.md <<'EOF'\nmake \\\n  clean\nrm -rf build\nEOF")
+        for command in (
+            "cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\ngit commit -m msg\n"
+            "cat > b.txt <<'EOF'\nhi\nEOF",
+            "cat > a.txt <<'EOF' && out=$(\n  git commit -m msg\n)\nbody\nEOF",
+            "cat > a.txt <<'EOF'\r\nbody\r\nEOF\r\ngit commit -m msg\r\n"
+            "cat > b.txt <<'EOF'\r\nhi\r\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(command, cwd=main, mentions="'main'")
+                self.assertDenied(command, cwd=main, mentions="'main'", ask=True)
 
     def test_code_in_a_here_document_still_blocks(self):
         for command, mentions in (
@@ -1007,7 +1013,7 @@ class FileHeredocTest(GitSafetyTestCase):
              "git commit -F - <<'EOF'\nmsg\nEOF", "force-push"),
             ("cat > a.txt <<'EOF' # note \\\nEOF\ngit reset --hard\ncat > b.txt <<'EOF'\nhi\nEOF",
              "git reset --hard"),
-            # The file is named again, so the command line may run it.
+            # A file that is written and then run.
             ("cat > cleanup.sh <<'EOF'\nrm -rf build\nEOF\nbash cleanup.sh", "rm -rf"),
             ("cat > /tmp/x.sh <<'EOF'\ngit push -f\nEOF\nchmod +x /tmp/x.sh && /tmp/x.sh",
              "force-push"),
@@ -1015,7 +1021,7 @@ class FileHeredocTest(GitSafetyTestCase):
              "git reset --hard"),
             # The shell runs a substitution in an unquoted body.
             ("cat > notes.md <<EOF\n$(git push -f)\nEOF", "force-push"),
-            # Only the body is dropped: the rest of the command line is still read.
+            # The rest of the command line is read too.
             ("cat > notes.md <<'EOF' && git push -f\ntext\nEOF", "force-push"),
             ("cat > notes.md <<'EOF'\ntext\nEOF\ngit push -f", "force-push"),
             ("cat > notes.md <<'EOF'\ntext\nEOF\necho \"$(git push -f)\"", "force-push"),

@@ -31,8 +31,7 @@ exception: a line that begins with its one `cd /absolute/path` is judged there
 commit is always judged by the branch checked out when the hook runs.
 
 Detection is segment- and flag-aware so chains (`git add . && git commit`) and
-global options (`git -C /path commit`) don't slip past. A here-document that only
-writes a file is not read as commands (see bash_code). Fails OPEN on
+global options (`git -C /path commit`) don't slip past. Fails OPEN on
 malformed input or git errors — a spurious block is worse than a missed edge case.
 """
 import fnmatch
@@ -45,7 +44,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
-    RESERVED, allow, bash_code, command_argvs, command_index, command_name,
+    RESERVED, allow, bash_command, command_argvs, command_index, command_name,
     quoted_substitutions, read_payload,
 )
 from _hookio import ask as _ask  # noqa: E402
@@ -891,8 +890,7 @@ def check_sql_drop(segment: str, tokens):
 
 def main() -> None:
     envelope = read_payload()  # fail open on a malformed envelope
-    # A here-document that only writes a file holds text, not commands.
-    cmd = bash_code(envelope)
+    cmd = bash_command(envelope)
     if not cmd:
         allow()
     try:
