@@ -1,0 +1,32 @@
+# Global git ignore, read by every repository on this machine.
+#
+# Files that usually hold secrets. `git add .` and `git add -A` skip them, so a
+# stray one cannot ride along into a commit. This is a net under the agent hooks,
+# which only see commands an agent runs: it also covers tools without hooks and
+# commands typed by hand.
+#
+# It does not affect a file git already tracks. To add one on purpose, use
+# `git add -f <file>`, or re-include the name in that repository's .gitignore
+# (for example `!.env`), which takes precedence over this file.
+#
+# The cost: git treats an ignored file as expendable. `git status` no longer
+# lists it, `git clean -X` and `-x` delete it, `git worktree remove` deletes a
+# worktree that holds one without `--force`, and checking out a branch that
+# tracks the same path overwrites it. Keep the only copy of a key or a .env
+# somewhere else.
+.env
+.env.*
+*.pem
+*.key
+
+# Templates hold placeholder values and are meant to be committed.
+!.env*.example
+!.env*.sample
+!.env*.template
+!.env*.dist
+!.env*.defaults
+!.env*.tpl
+!.env*.tmpl
+
+# Claude Code's per-machine project settings.
+**/.claude/settings.local.json
