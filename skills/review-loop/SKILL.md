@@ -119,11 +119,13 @@ the same diff.
   simulator, which it does not have: run those yourself and label them as yours. Then run these in
   parallel and triage the results together:
   - One reviewer, told to run `/code-review high <PR base>...HEAD` as part of its review.
-  - Codex, in the background, with the output sent to a scratch file:
+  - Codex, in round one only, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
     Always name the model, because Codex's configured default is a faster, weaker one. The findings follow the last `codex` line
-    of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails,
-    use a second reviewer without `/code-review` and say so in the PR.
+    of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails
+    or is out of quota, use a second reviewer without `/code-review` and say so in the PR.
+    Run Codex once per change, however many rounds follow: each run takes a large share of its 5-hour
+    limit. Later rounds, and reviews of commits added later, use an Opus reviewer instead.
 
 ### In any other agent
 
@@ -161,7 +163,7 @@ round:
 3. Update the criteria table.
 4. Check the fixes; this is the next round. Reread them yourself at Quick, and at Standard when they change
    only a few lines. Otherwise give them to one independent reviewer; at Standard, give it the focus of
-   the findings the fixes address (both focuses, if they span both).
+   the findings the fixes address (both focuses, if they span both). Never run Codex again for a recheck.
 
 Style suggestions never need another round. When rounds keep finding problems, simplify the design instead of
 adding patches. Ask when a fix would change a criterion.
