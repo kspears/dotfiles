@@ -10,9 +10,13 @@ from hookrun import bash_payload, run_hook
 HOOK = "git-safety.py"
 
 # Keep the developer's git config out of both repo setup and the hook's own git calls.
+# XDG_CONFIG_HOME matters too: git reads a global ignore from `$XDG_CONFIG_HOME/git/ignore`
+# (by default `~/.config/git/ignore`) whatever GIT_CONFIG_GLOBAL says, and one that lists
+# secret-shaped names makes the fixtures' own staging of such a file fail.
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
+    "XDG_CONFIG_HOME": os.devnull,
     "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
     "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com",
 }
