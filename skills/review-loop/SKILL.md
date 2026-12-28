@@ -119,11 +119,15 @@ the same diff.
   simulator, which it does not have: run those yourself and label them as yours. Then run these in
   parallel and triage the results together:
   - One reviewer, told to run `/code-review high <PR base>...HEAD` as part of its review.
-  - Codex, in the background, with the output sent to a scratch file:
+  - Codex, in the first round at Deep only, in the background, with the output sent to a scratch file:
     `codex -s read-only -m gpt-6.3-astra -c model_reasoning_effort='"high"' review --base <PR base>`.
     Always name the model, because Codex's configured default is a faster, weaker one. The findings follow the last `codex` line
-    of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails,
-    use a second reviewer without `/code-review` and say so in the PR.
+    of the output. Never send Codex code from a repository the user does not own. There, or if Codex fails
+    or is out of quota, use a second reviewer without `/code-review` and say so in the PR.
+    Run Codex once per change, however many rounds follow: each run takes a large share of its 5-hour
+    limit. A change raised to Deep later gets its one run then. Rechecks of fixes go to one Opus
+    reviewer (section 5). Where the full Deep reviews run again, such as for new work added later, a
+    second Opus reviewer without `/code-review` takes Codex's place.
 
 ### In any other agent
 
