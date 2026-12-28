@@ -14,6 +14,7 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply kevin
 - **neovim** — single-file config with lazy.nvim
 - **tmux** — Ayu Dark theme
 - **kitty** — terminal config
+- **git** — global ignore that keeps `.env`, `*.pem`, and `*.key` files out of `git add .`
 - **AI tools** — profile-aware Cursor, Claude Code, and Codex rules
 - **Brewfile** — Homebrew dependencies (macOS)
 - **AWS config** — templated per machine type
