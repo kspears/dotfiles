@@ -21,8 +21,9 @@ blocking every glob broke ordinary commands such as `ls *`.
 A single-line command can be hundreds of KB, so every matcher does work linear
 in its length: a hook that times out lets the command through. (Splitting it into
 words is not, for one very long word that is not a single unbroken run: a quoted
-string with whitespace in it, or a word full of quotes or backslashes. That is
-quadratic, about 2 s per split at 400 KB; see split_words() in _hookio.py.)
+string with whitespace in it, a word full of quotes or backslashes, or a run of
+punctuation. That is quadratic, about 2 s per split at 400 KB; see split_words()
+in _hookio.py.)
 """
 import os
 import re

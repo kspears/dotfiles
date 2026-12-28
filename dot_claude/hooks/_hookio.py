@@ -190,8 +190,9 @@ def split_words(cmd: str, punctuation: str = "", whitespace: str = " \t\r\n") ->
     way in every state: it adds it to the word. So each long run of them goes in as
     one such character, and comes back out in the word that character lands in. A
     stand-in character already in cmd counts as a run, so each one in shlex's input
-    is exactly one run. A word broken up by quotes or backslashes, or a quoted one
-    with whitespace in it, is still built a character at a time.
+    is exactly one run. A word broken up by quotes or backslashes, a quoted one with
+    whitespace in it, and a long run of punctuation are still built a character at
+    a time.
     """
     special = re.escape(whitespace + punctuation + "'\"\\")
     runs = []
