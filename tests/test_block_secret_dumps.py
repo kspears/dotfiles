@@ -377,6 +377,42 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 5)
                 self.assertEqual(res.returncode, 0, res.stderr[-300:])
 
+    def test_one_long_word_is_split_in_linear_time(self):
+        # shlex alone copies a word once per character it adds: at this size, about
+        # half a minute for each of the hook's two splits. Linear work takes well under
+        # a second.
+        start = time.monotonic()
+        res = run_hook(HOOK, bash_payload(".key" * 400000))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertTrue(res.allowed, res.stderr[-300:])
+
+    def test_a_long_word_is_read_like_a_short_one(self):
+        # A run of 256 or more ordinary characters goes through the word splitter as
+        # one stand-in character; the decision must still come from the word itself.
+        run = "d/" * 200
+        for command, denied in (
+            (f"cat {run}.env", True),
+            (f"cat {run}.env.example", False),
+            (f"cat '{run}server.pem'", True),
+            (f"cat {run}notes.txt {run}tls.key", True),
+            (f"cat {run}notes.txt", False),
+            (f"bash -c 'cat {run}id_rsa'", True),
+            (f'echo "$(cat {run}.netrc)"', True),
+            (f"cat {run}\\.env", True),
+            (f"grep -c TOKEN {run}.env", False),
+            (f"{run}.env", False),
+            (f"cat {run}proc/self/env\"iron\"", True),
+            (f"kubectl get {run} secret/db -o 'json'", True),
+            (f"kubectl get {run} pods -o 'json'", False),
+            ("cat d\0/.env", True),  # the stand-in character itself, in a short word
+            ("cat d\0/.env.example", False),
+            (f"cat {run}\0{run}.env", True),
+        ):
+            with self.subTest(command=command[:20] + "..." + command[-30:]):
+                res = run_hook(HOOK, bash_payload(command))
+                self.assertTrue(res.denied if denied else res.allowed,
+                                res.stdout + res.stderr[-300:])
+
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", {"tool_input": None},
                         {"tool_input": {"command": ["systemctl", "show"]}},

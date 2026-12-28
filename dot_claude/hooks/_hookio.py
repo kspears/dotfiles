@@ -173,6 +173,49 @@ def quoted_substitutions(cmd: str):
             heredocs.append(m["sq"] or m["dq"] or m["word"])
 
 
+# shlex adds to its token one character at a time and copies the token each time, so
+# a word of n characters costs n * n: about 2 s at 400 KB. A run of this many ordinary
+# characters is therefore handed to it as one stand-in character.
+_LONG_RUN = 256
+_STAND_IN = "\0"
+
+
+def split_words(cmd: str, punctuation: str = "", whitespace: str = " \t\r\n") -> list:
+    """shlex's POSIX split of cmd on `whitespace`, comments off, each run of
+    `punctuation` a word of its own: with the defaults, `shlex.split(cmd)`. Raises
+    ValueError on unbalanced quotes, as shlex does.
+
+    The words are shlex's own, in time linear in a long unbroken run. shlex reads a
+    character that is not whitespace, a quote, a backslash or punctuation the same
+    way in every state: it adds it to the word. So each long run of them goes in as
+    one such character, and comes back out in the word that character lands in. A
+    stand-in character already in cmd counts as a run, so each one in shlex's input
+    is exactly one run. A word broken up by quotes or backslashes, a quoted one with
+    whitespace in it, and a long run of punctuation are still built a character at
+    a time.
+    """
+    special = re.escape(whitespace + punctuation + "'\"\\")
+    runs = []
+
+    def stand_in(m):
+        runs.append(m.group())
+        return _STAND_IN
+
+    # The lookbehind starts a match only where a run starts, so a run too short to
+    # match is scanned once, not once from each of its characters.
+    lex = shlex.shlex(
+        re.sub(rf"(?<![^{special}])[^{special}]{{{_LONG_RUN},}}|{_STAND_IN}", stand_in, cmd),
+        posix=True, punctuation_chars=punctuation)
+    lex.whitespace = whitespace
+    lex.whitespace_split = True
+    lex.commenters = ""
+    words = list(lex)
+    if not runs:
+        return words
+    restore = iter(runs)
+    return [re.sub(_STAND_IN, lambda m: next(restore), word) for word in words]
+
+
 def command_argvs(cmd: str, fallback: bool = True):
     """Yield the argv of each simple command in cmd, with quoting resolved, then those
     of the substitutions inside its double quotes. A substitution that can't be parsed
@@ -197,12 +240,8 @@ def _plain_argvs(cmd: str, fallback: bool):
     comment: checking comment text as a command can over-block, but never hides
     a command the way a `#` inside a word (`a#b; git push -f`) would.
     """
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=_PUNCT)
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
     try:
-        tokens = list(lex)
+        tokens = split_words(cmd, _PUNCT, " \t\r")
     except ValueError:
         if not fallback:
             raise
