@@ -19,19 +19,20 @@ language). Catching those by reading the command as text does not converge, and
 blocking every glob broke ordinary commands such as `ls *`.
 
 A single-line command can be hundreds of KB, so every matcher does work linear
-in its length: a hook that times out lets the command through. (The shlex
-unquoting in main() is not: it is quadratic in one very long unbroken word, and
-can time out at a few MB.)
+in its length: a hook that times out lets the command through. (Splitting it into
+words is not, for one very long word that is not a single unbroken run: a quoted
+string with whitespace in it, a word full of quotes or backslashes, or a run of
+punctuation. That is quadratic, about 2 s per split at 400 KB; see split_words()
+in _hookio.py.)
 """
 import os
 import re
-import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
     WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
-    lead_index, read_payload,
+    lead_index, read_payload, split_words,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -482,7 +483,7 @@ def main() -> None:
     # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
     texts = [cmd]
     try:
-        texts.append(" ".join(shlex.split(cmd)))
+        texts.append(" ".join(split_words(cmd)))
     except ValueError:
         pass  # unbalanced quotes: match the raw text only
 
