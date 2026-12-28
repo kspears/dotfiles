@@ -1,6 +1,9 @@
 .aws
 skills
 
+# The repository's own README, which describes this repository and not $HOME.
+README.md
+
 # Repository tooling: the CI gate and its render output, never installed.
 build
 ci
