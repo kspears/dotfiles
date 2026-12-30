@@ -12,7 +12,7 @@ Ask first:
 - **Irreversible live changes:** a preview that shows destroy or replace; deleting or migrating
   real data; DNS or mail delivery; secrets, credentials, or security settings.
 - **Deploying a branch that has not merged** to a live system.
-- **Releases to users:** TestFlight, the App Store, a published package or image, a tag.
+- **Releases to users:** TestFlight, the App Store, Google Play, a published package or image, a tag.
 - **Going public or gone for good:** making a repository, page, or file public; deleting or
   archiving a repository.
 - **Messages to people:** email, posts, and comments outside the task's own PR.
