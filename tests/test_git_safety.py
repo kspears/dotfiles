@@ -995,28 +995,275 @@ class DestructiveFixesTest(GitSafetyTestCase):
                 self.assertAsked(command, mentions="git clean")
 
 
-class HeredocBodyTest(GitSafetyTestCase):
-    """A here-document's body is read as commands, whatever it feeds: the hook does
-    not tell text written to a file from a script."""
+# The two false alarms from the hook's log of 2027-01-01, shortened around the parts
+# that set them off: unbalanced quotes in here-documents before a plain push and a
+# `pgrep -fl`, and notes that mention the delete.
+LOGGED_PUSH = """S=/tmp/s; cd $S/m14; python3 - <<'E'
+def sub(p,*pairs):
+    for a,b in pairs:
+        assert a in s,(p,a)
+sub('Names.cs',('''        public override string ToString()
+            return $"{char.ToUpperInvariant(name[0])}{name.Substring(1)}: {Count} a minute";''',
+'''        /// <param name="withSpeed">With how many a machine makes.</param>'''))
+E
+zsh ../build14.sh; zsh ../ts.sh "A~FirstTests|B~SecondTests" | tail -2 | cut -c1-200; git commit -qaF - <<'E'
+Make the panel's buttons fit, and give the page what it needs
+E
+git push -q; cd /tmp/b; git fetch -q; git merge -q --ff-only 'feat/x@{upstream}' 2>&1|tail -1; \
+just build 2>&1 | grep "error CS\\|Exception" | grep -v grep; pgrep -fl "MacOS/Some App"; ls Logs/9*
+"""
+LOGGED_NOTE = """M=/tmp/memory; cat > $M/avoid-permission-prompts.md <<'X'
+---
+name: avoid-permission-prompts
+---
+The prompts came from `git-safety.py --ask`, which asks before `rm -rf` and force pushes.
+- Clear scratch with `sweep-scratch.py --clear <path>...`, never `rm -rf`. "use no commands" was not enough.
+- An apostrophe in a message made the hook read a later `pgrep -fl` as a forced push. Don't edit it.
+X
+echo "- [Avoid prompts](avoid-permission-prompts.md) - no \\`rm -rf\\`, messages in files; brief helpers" >> $M/MEMORY.md
+cat >> /tmp/s/brief-helpers.md <<'X'
+- Never use `rm -rf` or any recursive forced delete: it stops and waits for a person.
+X
+S=/tmp/s; sed "s#$S/m14#/tmp/b#" $S/build14.sh > $S/main.sh; zsh $S/main.sh
+"""
 
-    def test_text_written_to_a_file_is_gated_like_code(self):
-        for command, mentions in (
-            ("cat > notes.md <<'EOF'\nNever run rm -rf build here.\nEOF", "rm -rf"),
-            ("cat >> docs/runbook.md <<EOF\ngit push --force origin main\nEOF\ngit status",
-             "force-push"),
-            ("cat <<'EOF' > cleanup.sh\n#!/bin/sh\nrm -rf \"$1\"\nEOF\nls -l", "rm -rf"),
-            ("cat > /tmp/msg.txt <<'EOF'\nStop git push --force in CI\nEOF\n"
-             "git commit -F /tmp/msg.txt", "force-push"),
-            ("cat > body.md <<'EOF'\ngit reset --hard is gated now\nEOF\n"
-             "gh pr create --title x --body-file body.md", "git reset --hard"),
-            ("mkdir -p docs && cat > docs/x.md <<'EOF'\ntruncate -s 0 app.log\nEOF", "truncate"),
-            ("tee notes.md <<'EOF'\npsql -c 'DROP TABLE users'\nEOF", "DROP TABLE"),
-            # A multi-line substitution on the header line runs before the body starts.
-            ("cat > a.txt <<'EOF' && out=$(\n  git push --force\n)\nbody\nEOF", "force-push"),
+DELETES = ("rm -rf build", "rm -fr build", "rm -r -f build", "rm --recursive --force build")
+FORCE_PUSHES = ("git push -f", "git push --force", "git push --force-with-lease",
+                "git push origin +main")
+DANGEROUS = tuple((c, "rm -rf") for c in DELETES) + tuple((c, "force-push") for c in FORCE_PUSHES)
+
+
+class DataTextTest(GitSafetyTestCase):
+    """Text a command only prints or stores is not read as commands."""
+
+    def test_logged_false_alarms_are_allowed(self):
+        self.assertAllowedBothWays(LOGGED_PUSH)
+        self.assertAllowedBothWays(LOGGED_NOTE)
+
+    def test_the_same_lines_still_ask_for_the_real_thing(self):
+        self.assertAsked(LOGGED_PUSH.replace("git push -q;", "git push -qf;"), mentions="force-push")
+        self.assertAsked(LOGGED_PUSH + "git push --force\n", mentions="force-push")
+        self.assertAsked(LOGGED_NOTE + "rm -rf build\n", mentions="rm -rf")
+        self.assertAsked(LOGGED_NOTE.replace("sed ", "rm -fr build; sed "), mentions="rm -rf")
+
+    def test_text_that_is_only_stored_or_printed_is_allowed(self):
+        for danger, _ in DANGEROUS:
+            for template in (
+                "cat > notes.md <<'EOF'\nNever run\n{}\nit's gone.\nEOF",
+                "cat >> docs/runbook.md <<EOF\n{}\nEOF\ngit status",
+                "cat <<-'EOF' > notes.md\n\t{}\n\tEOF\nls -l",
+                "cat > a.md <<'A' && cat > b.md <<'B'\n{}\nA\n{}\nB\nls",
+                "tee notes.md <<'EOF' | head -3\n{}\nEOF",
+                "cat <<'EOF'\n{}\nEOF",
+                "cat > cleanup.sh <<'EOF'\n#!/bin/sh\n{}\nEOF\nchmod +x cleanup.sh; ls -l",
+                "cat > notes.md <<'EOF'\n{}\nEOF\nbash other.sh; npm test",
+                "cat > \"$F\" <<'EOF'\n{}\nEOF\ncat \"$F\"; echo done",
+                "git commit -F - <<'EOF' && echo done\n{}\nEOF",
+                "cat > body <<'EOF'\n{}\nEOF\ngit add . && git commit -F body && echo done",
+                "cat > ci.yml <<'EOF'\n- run: {}\nEOF\ncat ci.yml | head",
+                "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\" && echo done",
+                "cat > msg.txt <<'EOF'\n{}\nEOF\ngit commit -F msg.txt && git log -1",
+                "cat > body.md <<'EOF'\n{}\nEOF\ngh pr create --title x --body-file body.md",
+                "git commit -F - <<'EOF'\nDon't\n{}\nEOF\ngit push; pgrep -fl x",
+                "git commit -m \"$(cat <<'EOF'\nDon't\n{}\nEOF\n)\"",
+                "git commit -m 'Explain it\n\n{}\n\nDone'",
+                'git commit -m "first; {}; last" && git push',
+                'gh pr create --title x --body "one\n{}\ntwo"',
+                "echo 'one; {}; two' >> notes.md",
+                "grep -nE 'a|{}|b' notes.md | head",
+                "x=`date`; cat > notes.md <<'EOF'\n{}\nEOF",
+                "cat > notes.md 2>/dev/null <<'EOF'\n{}\nEOF",
+                "ls  # not this: {}",
+                "ls # don't\n# {}\ngit push; pgrep -f x # it's",
+            ):
+                command = template.replace("{}", danger)
+                with self.subTest(command=command):
+                    self.assertAllowed(command, ask=True)
+
+    def test_a_flag_counts_only_for_its_own_command(self):
+        for joint in ("; ", " && ", " || ", " | ", " & ", "\n", "\r\n"):
+            for left, right in (("git push", "pgrep -fl x"), ("git push -q", "tail -f log"),
+                                ("rm -r build", "pgrep -f x"), ("git push origin main", "date +%s")):
+                with self.subTest(joint=joint, left=left):
+                    self.assertAllowed(left + joint + right, ask=True)
+                    self.assertAllowed(right + joint + left, ask=True)
+            self.assertAsked("git status" + joint + "git push -f", mentions="force-push")
+            self.assertAsked("rm -rf build" + joint + "ls", mentions="rm -rf")
+        self.assertAsked("git push 2>&1 -f", mentions="force-push")
+        self.assertAsked("git push &>log -f", mentions="force-push")
+
+
+class TextThatRunsTest(GitSafetyTestCase):
+    """Text that a shell ends up running asks, whatever carries it there."""
+
+    def test_dangerous_commands_ask_wherever_they_run(self):
+        templates = (
+            "{}",
+            "echo \"it's\" && {}; echo 'a \"b'",
+            "(cd x && {})",
+            "if true; then {}; fi",
+            "bash -c '{}'", 'sh -c "true && {} && ls"', "zsh -c 'ls; {}'", "eval '{}'",
+            "ssh host '{}'", 'docker exec app sh -c "true && {} && ls"',
+            "bash <<'EOF'\n{}\nEOF", "sh <<EOF\n{}\nEOF", "zsh -s <<-EOF\n\t{}\n\tEOF",
+            "ssh host <<'EOF'\necho \"it's\"\n{}\nEOF", "sudo bash <<'EOF'\n{}\nEOF",
+            "xargs -I{x} sh -c '{x}' <<'EOF'\n{}\nEOF",
+            "bash <<'EOF'\n# don't\n{}\nEOF\ngit status",
+            "eval \"$(cat <<'EOF'\n{}\nEOF\n)\"", "bash -c \"$(cat <<'EOF'\n{}\nEOF\n)\"",
+            "cat <<'EOF' | sh\n{}\nEOF", "cat <<'EOF' | ssh host bash\n{}\nEOF",
+            "cat <<'EOF' | tee x.sh | bash\n{}\nEOF", "(cat <<'EOF'\n{}\nEOF\n) | sh",
+            "bash <<< '{}'", 'zsh <<< "{}"', "echo '{}' | bash", "printf 'ls\\n{}\\n' | sh",
+            "echo '{}' | xargs -I{x} sh -c '{x}'", "echo 'ls; {}; ls' | ssh host",
+            "echo $({})", 'echo "$({})"', "echo `{}`", 'echo "`{}`"',
+            'git commit -m "x $({}) y"', "x=$(\n{}\n)",
+            "cat > notes.md <<EOF\nit's $({}) here\nEOF", "cat > notes.md <<EOF\n`{}`\nEOF",
+            "git commit -F - <<EOF\n\"$({})\"\nEOF",
+        )
+        for danger, mentions in DANGEROUS:
+            for template in templates:
+                command = template.replace("{}", danger)
+                with self.subTest(command=command):
+                    self.assertAsked(command, mentions=mentions)
+
+    def test_a_file_written_and_run_on_one_line_asks(self):
+        for run in (
+            "bash x.sh", "./x.sh", "sh /tmp/w/x.sh", ". x.sh", "source x.sh", "zsh < x.sh",
+            "cat x.sh | sh", "chmod +x x.sh && ./x.sh", "sudo bash x.sh", "ssh host < x.sh",
+            "bash *.sh", "for f in *.sh; do bash $f; done", 'bash "$F"', "ls *.sh | xargs bash",
+            "find . -name '*.sh' -exec sh {} ;", "f=x.sh; bash $f", 'bash -c "$(cat x.sh)"',
+            "mv x.sh y.sh; bash y.sh", "cat x.sh > y.sh; bash y.sh", "bash <<'E'\n./x.sh\nE",
+            "bash -c './x.sh'", "bash x.sh 2>&1 | grep -v -e hint -e '^  - '",
+            "cat > y.sh <<'E'\nbash x.sh\nE\nbash y.sh", "echo 'bash x.sh' > y.sh; bash y.sh",
+            "echo './x.sh' | sh",
+        ):
+            for write_it in ("cat > x.sh <<'EOF'\n#!/bin/sh\nrm -rf build\nEOF\n",
+                             "cd /tmp/w && cat > /tmp/w/x.sh <<'EOF'\nit's\nrm -rf build\nEOF\n",
+                             "tee x.sh >/dev/null <<'EOF'\nrm -rf build\nEOF\n",
+                             "echo 'ls; rm -rf build; ls' > x.sh; "):
+                with self.subTest(command=write_it + run):
+                    self.assertAsked(write_it + run, mentions="rm -rf")
+
+    def test_output_that_is_handed_on_asks(self):
+        # Only standard output sent to a file is out of the way of what comes next.
+        for redirect in ("", " 2>/dev/null", " 2>e.log", " 2>&1", " >/dev/stdout"):
+            for source in ("cat" + redirect + " <<'EOF'\nrm -rf build\nEOF\n",
+                           "echo 'ls; rm -rf build; ls'" + redirect + "\n"):
+                for template in ('eval "$({})"', 'bash -c "$({})"', 'ssh host "$({})"',
+                                 'x=$({}); eval "$x"', "({}) | sh", "{ {}} | sh",
+                                 "if true; then {}fi | sh",
+                                 'git commit -m "$(eval "$({})")"'):
+                    command = template.replace("{}", source)
+                    with self.subTest(command=command):
+                        self.assertAsked(command, mentions="rm -rf")
+        self.assertAsked("printf -v x 'ls; rm -rf build; ls'; eval \"$x\"", mentions="rm -rf")
+
+    def test_other_ways_to_write_or_run_a_file_ask(self):
+        body = " <<'EOF'\nrm -rf build\nEOF\n"
+        for command in (
+            "sort -o x.sh" + body + "bash x.sh", "uniq - x.sh" + body + "bash x.sh",
+            "cat >! x.sh" + body + "bash x.sh", "exec > x.sh; cat" + body + "bash x.sh",
+            "cat > x.sh" + body + "cat x.sh | tee y.sh; sh y.sh",
+            "cat > x.sh" + body + "tee y.sh < x.sh; sh y.sh",
+            "cat > x.sh" + body + "sort -o y.sh x.sh; sh y.sh",
+            "cat > x.sh" + body + "{ cat x.sh; } | sh",
+            "cat > x.sh" + body + "if true; then cat x.sh; fi | sh",
+            "cat > x.sh" + body + "bash X.sh",
+            "cat > x.sh" + body + "GIT_EDITOR=./x.sh git commit --amend",
+            "cat > x.sh" + body + "GIT_PAGER=./x.sh git log",
+            "cat > x.sh" + body + "rg --pre ./x.sh foo",
+            "cat > w/x.sh" + body + "bash $(find w -type f)",
+            "cat > w/x.sh" + body + "bash -c 'cd w && sh *'",
+            "cat > w/x.sh" + body + "run-parts w",
+            "cat > scripts/clean.sh" + body + "npm run clean",
+            "cat > Dockerfile <<'EOF'\nRUN true && rm -rf build\nEOF\ndocker build .",
+            "bash <<'A'\ncat > x.sh" + body + "A\nbash x.sh",
         ):
             with self.subTest(command=command):
-                self.assertDenied(command, mentions=mentions)
-                self.assertAsked(command, mentions=mentions)
+                self.assertAsked(command, mentions="rm -rf")
+
+    def test_a_script_or_tool_file_asks_when_something_else_runs(self):
+        for path, run in (
+            ("scripts/clean.sh", "./build.sh"), ("scripts/clean.sh", "bash deploy.sh"),
+            ("env.sh", "source ~/.zshrc"), ("scripts/clean.sh", "make clean"),
+            ("compose.yaml", "docker compose up -d"), ("docker-compose.yml", "docker compose up"),
+            ("Rakefile", "rake clean"), ("mk/clean.mk", "make clean"), ("package.json", "npm ci"),
+            ("clean.just", "just clean"), ("mise.toml", "mise run clean"), ("tox.ini", "tox"),
+            ("Makefile.inc", "make clean"), ("lib/common", "./build.sh"),
+            (".github/workflows/ci.yml", "act"), ("roles/x/tasks/main.yml", "ansible-playbook s.yml"),
+            ("CMakeLists.txt", "cmake ."), ("clean.sh", "GIT_EDITOR=./build.sh git commit"),
+            ("\"$F\"", "git commit -m x"), ("\"$F\"", "bash \"$F\""), ("\"$F\"", "./build.sh"),
+        ):
+            with self.subTest(path=path, run=run):
+                self.assertAsked(f"cat > {path} <<'EOF'\nx:\n\trm -rf build\nEOF\n{run}",
+                                 mentions="rm -rf")
+        self.assertAsked("HOOK=.git/hooks/pre-commit\ncat > \"$HOOK\" <<'EOF'\nrm -rf build\nEOF\n"
+                         "chmod +x \"$HOOK\"", mentions="rm -rf")
+        self.assertAsked("cat > bin/wipe <<'EOF'\n#!/bin/sh\nrm -rf build\nEOF\nnpm run clean",
+                         mentions="rm -rf")
+
+    def test_commands_taken_out_of_the_line_keep_its_state(self):
+        forcing = make_repo(self.tmp, "forcing")
+        git(forcing, "config", "remote.origin.mirror", "true")
+        for command in (
+            "git config alias.p push && echo \"$(git p --force)\"",
+            "git config alias.p push\nbash <<'EOF'\ngit p --force\nEOF",
+            f"cd {forcing} && bash <<'EOF'\ngit push\nEOF\ncd {self.tmp}",
+            f"cd {forcing} && echo \"$(git push)\"; cd {self.tmp}",
+            f"(cd {forcing} && cat <<'EOF' | sh\ngit push\nEOF\n); cd {self.tmp}",
+        ):
+            with self.subTest(command=command):
+                self.assertAsked(command, mentions="force-push")
+        for command in ("psql -c \"$(echo 'DROP TABLE users')\"",
+                        "psql -c \"$(cat <<'EOF'\nDROP TABLE users;\nEOF\n)\""):
+            with self.subTest(command=command):
+                self.assertAsked(command, mentions="DROP TABLE")
+
+    def test_an_unquoted_body_runs_its_substitutions_whatever_reads_it(self):
+        for command in ("bash <<EOF\n# $(rm -rf build)\nEOF",
+                        "python3 - <<EOF\nit's \"$(rm -rf build)\" don't\nEOF",
+                        "cat > n.md <<\\\nEOF\n$(rm -rf build)\nEOF"):
+            with self.subTest(command=command):
+                self.assertAsked(command, mentions="rm -rf")
+
+    def test_a_script_hidden_by_a_copy_still_meets_the_commit_rule(self):
+        main = make_repo(self.tmp, "main")
+        seed(main)
+        self.assertDenied("cat > x.sh <<'EOF'\ngit commit -m one\nEOF\n"
+                          "cat x.sh | tee y.sh; sh y.sh", cwd=main, mentions="'main'", ask=True)
+        self.assertAllowed("cat > n.md <<'EOF'\ngit commit -m one\nEOF", cwd=main, ask=True)
+
+    def test_files_that_run_without_being_named_ask(self):
+        for path in ("Makefile", "justfile", ".git/hooks/pre-commit", "/etc/cron.d/x", "~/.zshrc",
+                     "~/.bash_aliases", ".githooks/pre-commit", "hooks/post-merge", ".justfile",
+                     "Taskfile.yml", "/etc/systemd/system/x.service", "lefthook.yml",
+                     ".huskyrc.json"):
+            with self.subTest(path=path):
+                self.assertAsked(f"cat > {path} <<'EOF'\nx:\n\trm -rf build\nEOF", mentions="rm -rf")
+
+    def test_what_the_hook_cannot_read_still_asks(self):
+        for command in (
+            "rm -rf 'unterminated",
+            "echo 'it's; rm -rf build",
+            "bash -c \"rm -rf build; echo it's\" 'x",
+            "cat > notes.md <<'EOF'\nrm -rf build\n",
+            "cat > notes.md <<'EOF' > >(sh)\nrm -rf build\nEOF",
+            "tee >(sh) <<'EOF'\nrm -rf build\nEOF",
+            "bash <(cat <<'EOF'\nrm -rf build\nEOF\n)",
+            "case x in x) rm -rf build;; esac",
+            "echo $'it\\'s'; rm -rf build",
+            "echo ${x:-\"it's\"}; rm -rf build",
+            "echo $((1 << 2)); rm -rf build",
+            "cat > a <<EOF\nx \\\nEOF\nrm -rf build\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertAsked(command, mentions="rm -rf")
+        self.assertAsked("git push -f 'unterminated", mentions="force-push")
+
+
+class HeredocBodyTest(GitSafetyTestCase):
+    def test_a_substitution_on_the_header_line_is_judged(self):
+        # It runs before the body starts.
+        self.assertAsked("cat > a.txt <<'EOF' && out=$(\n  git push --force\n)\nbody\nEOF",
+                         mentions="force-push")
 
     def test_a_commit_between_two_here_documents_is_still_judged(self):
         main = make_repo(self.tmp, "main")
@@ -1040,7 +1287,6 @@ class HeredocBodyTest(GitSafetyTestCase):
             ("cat <<'EOF' | sh\nrm -rf build\nEOF", "rm -rf"),
             ("cat > run.sh <<'EOF' | sh\nrm -rf build\nEOF", "rm -rf"),
             ("sudo tee /etc/cron.d/x <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
-            ("cat <<'EOF'\nrm -rf build\nEOF", "rm -rf"),
             # A backslash at the end of a body line, or of a comment, does not join the
             # closing line to it: the commands after it are not part of a later body.
             ("cat > a.txt <<'EOF'\nroot = C:\\data\\\nEOF\nrm -rf src\ncat > b.txt <<'EOF'\nhi\nEOF",
@@ -1269,6 +1515,34 @@ class AliasBudgetTest(GitSafetyTestCase):
 
 
 class FailOpenTest(GitSafetyTestCase):
+    def test_a_crash_in_the_reader_does_not_let_a_command_through(self):
+        script = os.path.join(HOOKS_DIR, "executable_" + HOOK)
+        code = (
+            "import importlib.util, sys\n"
+            "sys.argv = sys.argv[1:]\n"
+            "spec = importlib.util.spec_from_file_location('hook', sys.argv[0])\n"
+            "hook = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(hook)\n"
+            "def broken(*args):\n"
+            "    raise RuntimeError('broken reader')\n"
+            "hook.Reader.code = broken\n"
+            "hook.main()\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", code, script, "--ask"],
+            input=json.dumps(bash_payload("ls; rm -rf build", self.feature)),
+            capture_output=True, text=True, env={**os.environ, **GIT_ENV}, check=False)
+        self.assertTrue(HookResult(res.returncode, res.stdout, res.stderr).asked, res.stderr)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system Python")
+    def test_the_system_python_runs_the_hook(self):
+        # macOS ships an older Python, which runs the hook when Homebrew's is not on PATH.
+        res = subprocess.run(
+            ["/usr/bin/python3", "-B", os.path.join(HOOKS_DIR, "executable_" + HOOK), "--ask"],
+            input=json.dumps(bash_payload("echo \"$(ls)\"; rm -rf build", self.feature)),
+            capture_output=True, text=True, env={**os.environ, **GIT_ENV}, check=False)
+        self.assertTrue(HookResult(res.returncode, res.stdout, res.stderr).asked, res.stderr)
+
     def test_malformed_envelopes_are_allowed(self):
         for payload in ("", "not json", "[]", "null", {"tool_input": {}},
                         {"tool_input": {"command": 42}},
@@ -1278,8 +1552,8 @@ class FailOpenTest(GitSafetyTestCase):
                 res = run_hook(HOOK, payload, env=GIT_ENV)
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
-    def test_unparseable_quoting_fails_open(self):
-        self.assertAllowed("rm -rf 'unterminated")
+    def test_unparseable_harmless_commands_are_allowed(self):
+        self.assertAllowedBothWays("echo it's; git push origin main")
 
 
 if __name__ == "__main__":
