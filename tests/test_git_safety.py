@@ -1525,7 +1525,7 @@ class FailOpenTest(GitSafetyTestCase):
             "spec.loader.exec_module(hook)\n"
             "def broken(*args):\n"
             "    raise RuntimeError('broken reader')\n"
-            "hook.Reader.code = broken\n"
+            "sys.modules['_shell'].Reader.code = broken\n"
             "hook.main()\n"
         )
         res = subprocess.run(

@@ -6,6 +6,11 @@ known secret-dumping patterns, returns a permissionDecision=deny payload with
 a short reason hinting at a safer alternative. Otherwise exits 0 silently so
 the tool call proceeds.
 
+A match is judged again without the text that is only data (see StoredText): a note
+written with a here-document, a commit message, a search pattern. What is left decides,
+so a line that only mentions a dump goes through. A line the reader is unsure of is
+judged on all its words.
+
 On Read and Grep it denies a file that holds secrets, by the same names as the
 Bash rule for them (see is_secret_file), which reach past the deny rules in
 settings.json: those can't except templates, so they name only the usual .env
@@ -25,14 +30,23 @@ string with whitespace in it, a word full of quotes or backslashes, or a run of
 punctuation. That is quadratic, about 2 s per split at 400 KB; see split_words()
 in _hookio.py.)
 """
+import ast
+import functools
+import io
 import os
 import re
 import sys
+import tokenize
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from _hookio import (  # noqa: E402
     WRAPPERS, allow, bash_command, command_argvs, command_name, deny, is_env_file,
     lead_index, read_payload, split_words,
+)
+from _shell import (  # noqa: E402
+    GIT_TEXT_SUBS, MOVERS, NOTE, PRINTERS, SEARCHERS as TEXT_SEARCHERS, UNKNOWN, Reader,
+    Simple, Unsure, Word, joined,
 )
 
 PREFIX = "blocked by secret-dump filter: "
@@ -524,11 +538,334 @@ ARGV_RULES = [
 ]
 
 
+# --- text that is only data -------------------------------------------------------
+# Options of `git commit`, `git tag`, `git notes` and of `gh pr`, `gh issue`,
+# `gh release` whose value is text: with the value attached, and as the word before it.
+MESSAGE_ATTACHED = {"git": re.compile(r"--message=|-[aqsvne]*m."),
+                    "gh": re.compile(r"--(?:title|body|notes)=|-[tbn].")}
+MESSAGE_BEFORE = {"git": re.compile(r"--message|-[aqsvne]*m"),
+                  "gh": re.compile(r"--(?:title|body|notes)|-[tbn]")}
+
+# What a Python script on a here-document may use and still be known to run no command.
+# Anything else, such as os, subprocess or a module of the project, leaves its text in.
+PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+PYTHON_OPTIONS = re.compile(r"-[IBEsSuq]+|-")
+PYTHON_MODULES = {"ast", "collections", "csv", "datetime", "difflib", "hashlib", "html",
+                  "itertools", "json", "math", "pathlib", "re", "string", "sys", "textwrap", "time"}
+PYTHON_UNKNOWN = {"__builtins__", "__import__", "__loader__", "__spec__", "breakpoint", "compile",
+                  "delattr", "eval", "exec", "getattr", "globals", "locals", "setattr", "vars"}
+# Attributes that reach another module, or give a file another name.
+PYTHON_UNKNOWN_ATTRIBUTES = {"os", "sys", "io", "builtins", "modules", "system", "popen",
+                             "rename", "symlink_to", "hardlink_to", "link_to", "move", "copy_into",
+                             "move_into"}
+PYTHON_PATHS = {"Path", "PosixPath"}
+PYTHON_OPENERS = {"open", "read_text", "read_bytes", "write_text", "write_bytes"}
+# Past these a line is judged whole: a deep or long one can crash Python's own parser, or
+# take the reader so long that the hook times out, which lets the line through.
+MAX_LINE = 20_000
+MAX_WORK = 50_000  # words compared with the files that the line writes
+# What the reader does not follow: `$_`, the last word of the command before, and a
+# carriage return, which a shell does not take for the end of a word.
+NOT_FOLLOWED = re.compile(r"\$_(?!\w)|\$\{_\W|\r")
+# Options of a search whose value is the next word, so it isn't read as the pattern.
+SEARCH_VALUE = {"-A", "-B", "-C", "-m", "--include", "--exclude", "--exclude-dir"}
+RG_VALUE = {"-A", "-B", "-C", "-m", "-g", "--glob", "-t", "--type"}
+
+
+def python_writes(source: str):
+    """(files a Python script opens, files it writes), or None unless it is clear that it
+    runs no command and which files those are: each has to be named by a plain string."""
+    if re.search(r"[\f\0]", source):
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        nodes = list(ast.walk(ast.parse(source)))
+
+    def path(node):
+        """node without the `Path()` around it."""
+        while (isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords
+               and getattr(node.func, "attr", getattr(node.func, "id", "")) == "Path"):
+            node = node.args[0]
+        return node
+
+    # What each name is set to: plain strings, or None for anything else.
+    values, known = {}, set()
+
+    def bind(target, sources):
+        if isinstance(target, ast.Name):
+            known.add(id(target))
+            values.setdefault(target.id, set()).update(
+                getattr(path(node), "value", None) if isinstance(path(node), ast.Constant) else None
+                for node in sources)
+
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, [node.value])
+        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.Tuple, ast.List)):
+            bind(node.target, node.iter.elts)
+    for node in nodes:  # a parameter, an import, `with ... as`, `+=`
+        names = [getattr(node, field, None) for field in ("arg", "name", "asname")]
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and id(node) not in known:
+            names.append(node.id)
+        for name in names:
+            if isinstance(name, str):
+                values.setdefault(name, set()).add(None)
+
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    opened, written = set(), set()
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                       else [node.module or ""])
+            if not PYTHON_MODULES.issuperset(modules) or isinstance(node, ast.ImportFrom) and any(
+                    a.name in PYTHON_UNKNOWN_ATTRIBUTES | {"*"}
+                    or a.asname and a.name in PYTHON_PATHS for a in node.names):
+                return None
+        elif isinstance(node, ast.Name):
+            if node.id in PYTHON_UNKNOWN or (
+                    node.id in PYTHON_PATHS | {"open"} and id(node) not in called):
+                return None
+        elif isinstance(node, ast.Attribute):
+            if (node.attr in PYTHON_UNKNOWN_ATTRIBUTES or node.attr.startswith("__")
+                    or node.attr in PYTHON_PATHS | PYTHON_OPENERS and id(node) not in called):
+                return None
+        elif isinstance(node, ast.Call):
+            is_method = isinstance(node.func, ast.Attribute)
+            name = node.func.attr if is_method else getattr(node.func, "id", "")
+            if is_method and (name == "replace" and (len(node.args) < 2 or node.keywords)
+                              or name == "copy" and (node.args or node.keywords)):
+                return None  # a Path's, not a string's or a dict's
+            if name not in PYTHON_OPENERS:
+                continue
+            target = path(node.func.value if is_method else node.args[0] if node.args else None)
+            files = ({target.value} if isinstance(target, ast.Constant)
+                     else values.get(target.id, {None}) if isinstance(target, ast.Name) else {None})
+            if not all(isinstance(f, str) and not re.search(r"\s", f) for f in files):
+                return None
+            opened |= files
+            modes = node.args[0 if is_method else 1:][:1] + [
+                k.value for k in node.keywords if k.arg in ("mode", None)]
+            if name.startswith("write") or name == "open" and not all(
+                    isinstance(m, ast.Constant) and isinstance(m.value, str)
+                    and not set(m.value) & set("wax+") for m in modes):
+                written |= files
+    return None if written and "#!" in source else (opened, written)
+
+
+def python_script(source: str):
+    """(files a Python script writes, spans of its text), or None when its text may be
+    more than text. The name of each file it opens has to be in what is left of it."""
+    files = python_writes(source)
+    if files is None:
+        return None
+    spans, left, pos = python_text(source), "", 0
+    for start, end in spans:
+        left, pos = left + source[pos:start] + "\n", end
+    left += source[pos:]
+    return (files[1], spans) if all(f in left for f in files[0]) else None
+
+
+def python_text(source: str) -> list:
+    """Spans of a Python script that are text: comments, and strings with a space or a
+    line break in them. Any other string stays, since it may name a file the script
+    prints, and so does an f-string."""
+    starts = [0]
+    for line in source.split("\n"):
+        starts.append(starts[-1] + len(line) + 1)
+    spans = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        kind = tokenize.tok_name[token.type]
+        if kind == "COMMENT" or kind == "STRING" and re.search(r"\s", token.string) and not re.match(
+                "[a-z]*f", token.string, re.I):
+            start = starts[token.start[0] - 1] + token.start[1]
+            end = starts[token.end[0] - 1] + token.end[1]
+            if source[start:end] != token.string:
+                raise ValueError("a token that is not where Python says it is")
+            spans.append((start, end))
+    return spans
+
+
+class Command(Simple):
+    script = None  # python_script() of a Python here-document
+
+    def text_from(self, git_subs=GIT_TEXT_SUBS):
+        return super().text_from(git_subs) if self.script is None else len(self.words)
+
+    def text_words(self) -> set:
+        """Indexes of the words whose quoted text is only text to this command, and
+        names no file that it reads."""
+        first, name = self.text_from(), self.name()
+        if first is None:
+            return set()
+        values = [w.value for w in self.words]
+        if name in PRINTERS:
+            return set(range(first, len(values)))
+        if name in TEXT_SEARCHERS:
+            options = [v for v in values[first:] if v.startswith("-")]
+            # With one of these the first operand is a file. ("--" begins both names.)
+            if any(long.startswith(o.partition("=")[0]) for o in options
+                   for long in ("--regexp", "--file")) or any(
+                    set("ef") & set(o) for o in options if not o.startswith("--")):
+                return set()
+            takes_value = RG_VALUE if name == "rg" else SEARCH_VALUE
+            return set([i for i in range(first, len(values)) if not values[i].startswith("-")
+                        and values[i - 1] not in takes_value][:1])
+        if name not in MESSAGE_BEFORE:
+            return set()
+        return {i for i in range(first, len(values))
+                if MESSAGE_ATTACHED[name].match(values[i])
+                or i > first and MESSAGE_BEFORE[name].fullmatch(values[i - 1])}
+
+
+@functools.lru_cache(maxsize=None)
+def real_path(directory: str) -> str:
+    return os.path.realpath(directory).lower().rstrip("/") + "/"
+
+
+class StoredText(Reader):
+    """Finds the text on a command line that is only printed, stored or searched for."""
+    simple = Command
+    work = 0
+
+    def find_data(self):
+        for c in self.commands:
+            self.read_script(c)
+        super().find_data()
+
+    def read_script(self, c):
+        """Set c.script if c is a Python here-document that runs no command."""
+        if (c.lead() or not PYTHON.fullmatch(c.name()) or c.inputs or c.strings
+                or len(c.heredocs) != 1 or c.heredocs[0].expands or c.heredocs[0].strips_tabs
+                or not all(PYTHON_OPTIONS.fullmatch(w.value) for w in c.words[1:])):
+            return
+        try:
+            c.script = python_script(self.cmd[slice(*c.heredocs[0].body)])
+        except (SyntaxError, ValueError):
+            return
+
+    @staticmethod
+    def files_written(pipeline):
+        files = Reader.files_written(pipeline)
+        for c in pipeline:
+            values = [w.value for w in c.words]
+            if c.name() == "tee" and "--" in values:
+                files += [w for w in c.words[values.index("--") + 1:] if w.value.startswith("-")]
+            for name in c.script[0] if c.script else ():
+                file = Word(0)
+                file.value = name
+                files.append(file)
+        return files
+
+    def goes_nowhere(self, command):
+        # Text a substitution hands to a word that names a file: `cat "$(echo ...)"`.
+        if command.pipeline[-1].stdout is None and isinstance(command.context, tuple):
+            host, index = command.context
+            if host is None or index not in host.text_words():
+                return False
+        return super().goes_nowhere(command)
+
+    def may_run(self, file, pipeline):
+        # Only a file named like a note is clearly for reading. A script that dumps a
+        # secret is stopped where it is written: the command that runs it later does not
+        # show what is in it.
+        if (not NOTE.search(file.value) or UNKNOWN.search(file.name)
+                or any(self.cmd.startswith("#!", h.body[0]) for c in pipeline for h in c.heredocs)
+                or any(w.value.startswith("#!") for c in pipeline for w in c.words)):
+            return True
+        self.work += sum(len(c.words) + 1 for c in self.commands)
+        if self.work > MAX_WORK:
+            raise Unsure("too much to compare")
+        return super().may_run(file, pipeline)
+
+    def glob_matches(self, word, file):
+        """False too when the glob is in a directory that the file is not under."""
+        if not super().glob_matches(word, file):
+            return False
+        globbed, directory = word.value.rpartition("/")[0], self.directory(file)
+        if not globbed.startswith("/") or UNKNOWN.search(globbed) or not directory:
+            return True
+        return real_path(directory).startswith(real_path(globbed))
+
+    def directory(self, file):
+        """The absolute directory file is written in, or None when the hook can't tell:
+        its own, or that of the only `cd` on the line, which begins it and is
+        joined to what follows by `&&`."""
+        path = os.path.dirname(file.value)
+        if not path.startswith("/"):
+            moves = [c for c in self.commands if c.name() in MOVERS]
+            first = self.commands[0]
+            if (moves != [first] or first.context or first.lead() or len(first.words) != 2
+                    or not re.match(r"\s*&&", self.cmd[first.words[1].end:])):
+                return None
+            path = os.path.join(first.words[1].value, path)
+        return path if path.startswith("/") and not UNKNOWN.search(path) else None
+
+    def without_text(self) -> str:
+        """The command line without that text and without comments."""
+        cuts = [(start, end, "") for start, end in self.comments]
+        for c in self.commands:
+            if id(c) not in self.data:
+                continue
+            cuts += [(start, end, "_") for i in c.text_words() for start, end in c.words[i].literals]
+            for heredoc in c.heredocs:
+                if c.script is None:
+                    cuts += self.body_cuts(heredoc)
+                    continue
+                offset = heredoc.body[0]
+                cuts += [(offset + start, offset + end, "_")
+                         for start, end in c.script[1]]
+        # The rules stop at the end of a command or a line: leave what ends one.
+        cuts = [(start, end, new + ";" * bool(set(self.cmd[start:end]) & set(";|&"))
+                 + "\n" * ("\n" in self.cmd[start:end])) for start, end, new in cuts]
+        return self.render(0, len(self.cmd), sorted(cuts), None)
+
+
+def without_stored_text(raw: str) -> str:
+    """The command line as typed, without the text that is only data; all of it when the
+    reader is unsure of it or fails."""
+    try:
+        if len(raw) <= MAX_LINE and not NOT_FOLLOWED.search(raw):
+            return joined(StoredText(raw).without_text())
+    except Exception:
+        pass
+    return joined(raw)
+
+
 READ_REASON = (
     "This file holds secrets (.env, .dev.vars, a private key, .netrc, cloud "
     "credentials). Read a template such as `.env.example`, or ask the user for the "
     "one value needed."
 )
+
+
+def find_dump(cmd: str):
+    """Why this command is denied, or None."""
+    # Also match the shell-unquoted text, so quoting (`-o 'json'`,
+    # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
+    texts = [cmd]
+    try:
+        texts.append(" ".join(split_words(cmd)))
+    except ValueError:
+        pass  # unbalanced quotes: match the raw text only
+
+    for matches, reason in TEXT_RULES:
+        if any(matches(t) for t in texts):
+            return reason
+
+    # The argv rules only fire on a kubectl or ps word or a secret file's name.
+    # Splitting drops only quotes and backslashes from inside a word, so a command
+    # without those once quotes and backslashes are removed has nothing for them:
+    # skip the split.
+    bare = cmd.translate({ord('"'): None, ord("'"): None, ord("\\"): None})
+    if ("kubectl" not in bare and not re.search(r"\bps\b", bare)
+            and not SECRET_HINT.search(bare)):
+        return None
+    argvs = list(command_argvs(cmd))
+    for matches, reason in ARGV_RULES:
+        if matches(argvs):
+            return reason
+    return None
 
 
 def main() -> None:
@@ -548,30 +885,13 @@ def main() -> None:
     if not cmd:
         allow()
 
-    # Also match the shell-unquoted text, so quoting (`-o 'json'`,
-    # `/proc/self/env"iron"`) can't hide a command from patterns written plain.
-    texts = [cmd]
-    try:
-        texts.append(" ".join(split_words(cmd)))
-    except ValueError:
-        pass  # unbalanced quotes: match the raw text only
-
-    for matches, reason in TEXT_RULES:
-        if any(matches(t) for t in texts):
-            deny(reason, PREFIX)
-
-    # The argv rules only fire on a kubectl or ps word or a secret file's name.
-    # Splitting drops only quotes and backslashes from inside a word, so a command
-    # without those once quotes and backslashes are removed has nothing for them:
-    # skip the split.
-    bare = cmd.translate({ord('"'): None, ord("'"): None, ord("\\"): None})
-    if ("kubectl" not in bare and not re.search(r"\bps\b", bare)
-            and not SECRET_HINT.search(bare)):
-        return
-    argvs = list(command_argvs(cmd))
-    for matches, reason in ARGV_RULES:
-        if matches(argvs):
-            deny(reason, PREFIX)
+    reason = find_dump(cmd)
+    if reason:
+        left = without_stored_text(payload["tool_input"]["command"])
+        if left != cmd:
+            reason = find_dump(left)
+    if reason:
+        deny(reason, PREFIX)
     # No match — silent passthrough.
 
 
