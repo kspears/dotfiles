@@ -1,8 +1,12 @@
 """Behavior tests for dot_claude/hooks/executable_block-secret-dumps.py."""
+import json
+import os
+import subprocess
+import sys
 import time
 import unittest
 
-from hookrun import bash_payload, run_hook
+from hookrun import HOOKS_DIR, HookResult, bash_payload, run_hook
 
 HOOK = "block-secret-dumps.py"
 PREFIX = "blocked by secret-dump filter: "
@@ -423,15 +427,9 @@ class BlockSecretDumpsTest(unittest.TestCase):
                 self.assertTrue(res.allowed, res.stdout + res.stderr)
 
 
-# A here-document's body is read as commands, whatever it feeds: the hook does not
-# tell text written to a file from a script.
+# A here-document's body is read as commands unless it is clear that it is only text
+# (see STORED).
 HEREDOC_BODIES = [
-    ("cat > runbook.md <<'EOF'\nRestart it, then run systemctl show nginx\nEOF", "systemctl show"),
-    ("cat >> notes.md <<EOF\nNever run systemctl show on the gateway.\nEOF\nls", "systemctl show"),
-    ("tee docs/secrets.md <<'EOF'\nop read op://vault/item/field\nEOF", "op read"),
-    ("cat > /tmp/msg.txt <<'EOF'\nStop running systemctl show in the check\nEOF\n"
-     "git commit -F /tmp/msg.txt", "systemctl show"),
-    ("cat > notes.md <<'EOF'\ncat /proc/1/environ\nEOF", "/proc/<pid>/environ"),
     # A multi-line substitution on the header line runs before the body starts.
     ("cat > a.txt <<'EOF' && out=$(\n  systemctl show nginx\n)\nbody\nEOF", "systemctl show"),
     ("bash <<'EOF'\nsystemctl show nginx\nEOF", "systemctl show"),
@@ -458,18 +456,10 @@ HEREDOC_BODIES = [
      "git commit -F msg.txt && sh msg.txt", "ansible-vault view"),
 ]
 
-# A text search's pattern and a commit message are read like any other text: the
-# hook does not tell a word that is data from one that is run.
+# Searches and commits whose line holds a dump, or may hold one, outside the pattern
+# and the message.
 PATTERNS_AND_MESSAGES = [
-    ("grep -rn 'systemctl show' docs/", "systemctl show"),
-    ("rg 'op read' -g '*.md'", "op read"),
-    ("grep -n \"ansible-vault view\" Makefile", "ansible-vault view"),
-    ("grep -rn '/proc/self/environ' src/", "/proc/<pid>/environ"),
     ("if grep -q 'systemctl show' deploy.sh; then echo found; fi", "systemctl show"),
-    ("git commit -m 'Stop using systemctl show in the health check'", "systemctl show"),
-    ("git add -A && git commit -m\"drop systemctl show\"", "systemctl show"),
-    ("git commit -m \"$(cat <<'EOF'\nDrop systemctl show\n\nIt printed Environment.\nEOF\n)\"",
-     "systemctl show"),
     # A quote in a comment or a here-document body hides nothing that follows it.
     ("# config check (grep doesn't show it)\nsystemctl show nginx\n# that's all", "systemctl show"),
     ("cat > n.md <<'EOF'\ngrep doesn't help\nEOF\nsystemctl show nginx\n# it's done", "systemctl show"),
@@ -628,14 +618,14 @@ class TextRulesTest(unittest.TestCase):
                     self.assertTrue(res.reason.startswith(PREFIX), res.reason)
                     self.assertIn(mentions, res.reason)
 
-    def test_a_here_document_body_is_read_whatever_it_feeds(self):
+    def test_a_here_document_body_that_may_run_is_read(self):
         for command, mentions in HEREDOC_BODIES:
             with self.subTest(command=command):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertTrue(res.denied, f"expected deny, got {res.stdout!r}{res.stderr}")
                 self.assertIn(mentions, res.reason)
 
-    def test_a_pattern_or_message_is_read_like_any_text(self):
+    def test_a_dump_next_to_a_pattern_or_message_is_denied(self):
         for command, mentions in PATTERNS_AND_MESSAGES:
             with self.subTest(command=command):
                 res = run_hook(HOOK, bash_payload(command))
@@ -663,6 +653,271 @@ class TextRulesTest(unittest.TestCase):
                 res = run_hook(HOOK, bash_payload(command))
                 self.assertLess(time.monotonic() - start, 5)
                 self.assertEqual(res.returncode, 0, res.stderr[-300:])
+
+
+# One plain dump per rule. The last three are found only as commands, so the hook misses
+# them in a quoted string it does not know to be one (`echo 'cat .env' | bash`).
+DUMPS = ["systemctl show nginx", "cat /proc/1/environ", "ansible-vault view vault.yml",
+         "kubectl get secret db -o yaml", "op read op://vault/item/field",
+         "security find-generic-password -s op-service-account -w", "ssh web1 env",
+         "ps eww", "cat .env", "sort < .env.local"]
+
+# Where a text is only stored, searched for or printed.
+STORED = [
+    "cat > notes.md <<'E'\nNever run %s here. It isn't safe.\nE",
+    "cat >> docs/notes.md <<E\n%s\nE\nls docs",
+    "tee docs/notes.md <<'E'\n%s\nE",
+    "cat > /tmp/msg.txt <<'E'\nStop using:\n%s\nE\ngit commit -F /tmp/msg.txt && git push",
+    "git commit -F - <<'E'\n%s\nE",
+    "git commit -m 'Stop using %s'",
+    "git add -A && git commit -am\"Drop %s\"",
+    "git commit -m \"$(cat <<'E'\nDrop it\n\n%s\nE\n)\"",
+    "gh pr create --title 'Drop %s' --body 'It was %s.'",
+    "gh pr create --title x --body-file - <<'E'\n%s\nE",
+    "grep -rn '%s' docs/",
+    "grep -n \"%s\" Makefile | head -5",
+    "rg '%s' -g '*.md'",
+    "rg -g '*.md' '%s' docs",
+    "grep -A 3 --include '*.md' -rn '%s' docs",
+    "echo 'never run %s'",
+    "echo '%s' >> notes.txt",
+    "ls  # not %s",
+    "python3 - <<'E'\n# not %s\np = 'notes.md'\ns = open(p).read()\n"
+    "open(p, 'w').write(s.replace('old', \"\"\"run %s\n\"\"\"))\nE\nmake check",
+]
+
+# The same text where something runs it.
+RUN = [
+    "bash <<'E'\n%s\nE",
+    "ssh host <<'E'\n%s\nE",
+    "cat <<'E' | sh\n%s\nE",
+    "bash -c '%s'",
+    "eval '%s'",
+    "echo \"$(%s)\"",
+    "git commit -m \"$(%s)\"",
+    "grep \"$(%s)\" notes.md",
+    "cat > notes.md <<E\n$(%s)\nE",
+    "cat > notes.md <<'E'\ntext\nE\n%s",
+    "git commit -m 'text' && %s",
+    "ls # text\n%s",
+]
+
+# Where it is run from a quoted string or a file, or may be.
+MAY_RUN = [
+    "echo '%s' | bash",
+    "bash <<< '%s'",
+    "git commit -m \"`%s`\"",
+    "cat > notes.md <<E\n`%s`\nE",
+    "cat > notes.md <<'E'\nit's\nE\n%s\n# that's all",
+    "cat > notes.txt <<'E'\n%s\nE\nsh notes.txt",
+    "cat > notes.txt <<'E'\n%s\nE\n. ./notes.txt",
+    "cat > notes.txt <<'E'\n%s\nE\ncat notes.txt | sh",
+    "cat > notes.txt <<'E'\n%s\nE\ncp notes.txt run.sh; ./run.sh",
+    "echo '%s' > notes.txt; bash notes.txt",
+    # A script is judged where it is written, whatever the line does with it.
+    "cat > run.sh <<'E'\n%s\nE",
+    "cat > run <<'E'\n%s\nE",
+    "cat > .git/hooks/notes.md <<'E'\n%s\nE",
+    "cat > \"$F\" <<'E'\n%s\nE",
+    "echo '%s' > run.sh",
+    "cat > notes.txt <<'E'\n#!/bin/sh\n%s\nE\nchmod +x notes.txt",
+    "cat > $N.txt <<'E'\n%s\nE\nbash n.txt",
+    "tee -- -n.txt <<'E'\n%s\nE\nsh ./-n.txt",
+    "echo '%s'; eval \"$_\"",
+    "echo '%s'; eval \"${_}\"",
+    "echo x\r#; %s",
+    "python3 - <<'E'\nopen('run.sh', 'w').write(\"\"\"%s\n\"\"\")\nE",
+    "python3 - <<'E'\nimport os\nos.system(\"\"\"%s \"\"\")\nE",
+    "python3 - <<'E'\nimport subprocess\nsubprocess.run(\"\"\"%s \"\"\", shell=True)\nE",
+    "python3 - <<'E'\nopen('a.txt', 'w').write(\"\"\"%s\n\"\"\")\nE\nsh a.txt",
+    "x=$(python3 - <<'E'\nprint(\"\"\"%s \"\"\")\nE\n)\neval \"$x\"",
+    "python3 - <<'E' | sh\nprint(\"\"\"%s \"\"\")\nE",
+    # The reader is unsure of these, so all their words count.
+    "case x in x) echo '%s';; esac",
+    "cat > notes.md <<'E'\n%s",
+]
+
+# A Python here-document whose text stays in: it may run a command, or writes a file the
+# hook can't tell for a note.
+PYTHON_TEXT_KEPT = [
+    "import os\nos.popen('systemctl show nginx')",
+    "from os import system\nsystem('systemctl show nginx')",
+    "import os as o\no.system('systemctl show nginx')",
+    "import os\nf = os\nf.system('systemctl show nginx')",
+    "import pathlib\npathlib.os.system('systemctl show nginx')",
+    "import sys\nsys.modules['os'].system('systemctl show nginx')",
+    "__import__('os').system('systemctl show nginx')",
+    "exec('import os; os.system(\"systemctl show nginx\")')",
+    "import helper\nhelper.run('systemctl show nginx')",
+    "import io\nio.open('run.sh', 'w').write('systemctl show nginx')",
+    "o = open\no('run.sh', 'w').write('systemctl show nginx')",
+    "import sys\nopen(sys.argv[0], 'w').write('systemctl show nginx')",
+    "p = 'a.md'\np = p[:1] + '.sh'\nopen(p, 'w').write('systemctl show nginx')",
+    "p = 'a.md'\nfor p in ('run.sh',):\n    open(p, 'w').write('systemctl show nginx')",
+    "p = 'a.md'\ndef f(p):\n    open(p, 'w').write('systemctl show nginx')\nf('run.sh')",
+    "m = 'w'\nopen('run.sh', m).write('systemctl show nginx')",
+    "from pathlib import Path\nPath('run.sh').write_text('systemctl show nginx')",
+    "from pathlib import Path\np = Path('a.md')\np.write_text('systemctl show nginx')\np.rename('run.sh')",
+    "from pathlib import Path\np = Path('a.md')\np.write_text('systemctl show nginx')\np.replace('run.sh')",
+    *(f"from pathlib import Path\np = Path('a.md')\np.write_text('systemctl show nginx')\n{move}"
+      for move in ("p.replace(target='run.sh')", "Path.replace(p, 'run.sh')", "p.copy(target='run.sh')",
+                   "P = Path\nP.replace(p, 'run.sh')")),
+    "from pathlib import Path as P\np = P('a.md')\np.write_text('systemctl show nginx')\nP.replace(p, 'x')",
+    "open('a.md', 'w').write('#!/bin/sh ; systemctl show nginx')",
+    "print('systemctl show nginx'",
+    "y = 1" + "**1" * 6000 + "\nprint('systemctl show nginx')",
+    "y = " + "-" * 19000 + "1\nprint('systemctl show nginx')",
+    "y = 1" + "**1" * 20000 + "\nprint('systemctl show nginx')",
+]
+
+# A Python here-document that opens a file the hook can't name: the path may be in any of
+# its strings, or in a note written on the same line.
+PYTHON_PATH_HIDDEN = [
+    "print(open('''/proc/1/environ\\\n''').read())",
+    "p = '''\\\n/proc/1/environ'''\nprint(open(p).read())",
+    "print(open('/proc/1/\\\nenviron').read())",
+    "for p in '/proc/1/environ /proc/2/environ'.split():\n    print(open(p).read())",
+    "print(open('/proc/1/environ '.strip()).read())",
+    "import json\nprint(open(json.loads('[\"/proc/1/environ\", 1]')[0]).read())",
+    "import io\nprint(io.FileIO('/proc/1/environ x'[:15]).read())",
+    "from pathlib import Path\nprint(Path('/proc/1/environ x'[:15]).read_text())",
+    "from pathlib import Path\nprint((Path('/proc') / '1/environ x'[:9]).read_text())",
+    *(f"# a{c}b\nprint(open('/proc/1/environ').read())\nx = 'aaa bbb ccc ddd eee fff ggg hhh'"
+      for c in "\u2028\u2029\x85\x0c\x0b\x1c\r"),
+]
+
+
+def check(test, command, denied):
+    with test.subTest(command=command):
+        res = run_hook(HOOK, bash_payload(command))
+        test.assertEqual(res.returncode, 0, res.stderr)
+        test.assertTrue(res.denied if denied else res.allowed, res.stdout + res.stderr)
+
+
+class StoredTextTest(unittest.TestCase):
+    def test_text_that_is_only_stored_is_allowed(self):
+        for form in STORED:
+            for dump in DUMPS:
+                check(self, form.replace("%s", dump), denied=False)
+
+    def test_a_script_that_edits_several_notes_is_allowed(self):
+        check(self, "python3 - <<'E'\nfrom pathlib import Path\nfor p in ('a.md', 'b.md'):\n"
+              "    s = open(p).read()\n    open(p, 'w').write(s + 'not systemctl show nginx')\n"
+              "Path('c.md').write_text('nor op read op://a/b/c')\nE", denied=False)
+
+    def test_the_command_that_was_blocked_on_a_note(self):
+        check(self, """cd /tmp/memory && python3 - <<'PY'
+p="hooks-note.md"; s=open(p).read()
+head,_=s.split("\\n---\\n",1)
+body='''
+The filter still matches text: a here-document that writes a script with its denied
+commands (a `systemctl show` line) is refused.
+'''
+open(p,"w").write(head+"\\n---\\n"+body)
+p="INDEX.md"; L=open(p).read().split("\\n")
+open(p,"w").write("\\n".join(L))
+PY
+head -12 hooks-note.md; grep note INDEX.md
+~/.claude/hooks/sweep-scratch.py --clear /tmp/scratchpad/* 2>&1 | tail -2; git -C /tmp/repo status -sb""",
+              denied=False)
+
+    def test_a_glob_counts_only_in_the_folder_of_the_note(self):
+        note = "cd /tmp/memory && cat > note.md <<'E'\nsystemctl show nginx\nE\n"
+        check(self, note + "./clean /tmp/scratchpad/*", denied=False)
+        check(self, note.replace("&&", ";") + "./clean /tmp/scratchpad/*", denied=True)
+        for command in ("./clean /tmp/memory/*", "./clean /tmp/*", "./clean *",
+                        "cd /tmp/scratchpad; ./clean /tmp/memory/*", "./clean \"$D\"/*"):
+            check(self, note + command, denied=True)
+
+
+class TextThatMayRunTest(unittest.TestCase):
+    def test_a_line_that_is_slow_to_read_is_denied_in_time(self):
+        loop = "".join(f"{a} = {b}\n" for a in "pqrst" for b in "pqrst") * 70
+        notes = "cd /tmp\n" + "cat > n.md <<'E'\nx\nE\n" * 200
+        for label, command in (
+                ("names", f"python3 - <<'E'\n{loop}open(p, 'w')\nE\n"),
+                ("files", "python3 - <<'E'\n" + "p = 'n.md'\nopen(p, 'w')\n" * 800 + "E\n"),
+                ("globs", notes + "./clean" + " /tmp/a/*" * 1500 + "\n"),
+                ("blocks", "{ " * 9500),
+                ("pipeline", "echo x" + " | cat" * 180 + " | tee" + " n.md" * 1400 + "\n"),
+                ("folders", "echo x | tee" + " n.md" * 1500 + "\ncd" + " a" * 4500 + "\n"),
+                ("long globs", notes + "./clean" + " /tmp/a/*" * 40000 + "\n")):
+            with self.subTest(label):
+                start = time.monotonic()
+                res = run_hook(HOOK, bash_payload(command + "systemctl show nginx"))
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertTrue(res.denied, res.stderr[-300:])
+
+    def test_text_that_is_run_is_denied(self):
+        for form, dumps in [(f, DUMPS) for f in RUN] + [(f, DUMPS[:-3]) for f in MAY_RUN]:
+            for dump in dumps:
+                check(self, form.replace("%s", dump), denied=True)
+
+    def test_a_python_script_that_may_run_it_is_denied(self):
+        for source in PYTHON_TEXT_KEPT:
+            check(self, f"python3 - <<'E'\n{source}\nE", denied=True)
+        for source in PYTHON_PATH_HIDDEN:
+            check(self, f"python3 - <<'E'\n{source}\nE", denied=True)
+        reads = "python3 - <<'P'\np = open('l.txt').read().strip()\nprint(open(p).read())\nP"
+        check(self, f"echo '/proc/1/environ' > l.txt; {reads}", denied=True)
+        check(self, f"cat > l.txt <<'E'\n/proc/1/environ\nE\n{reads}", denied=True)
+        for start in ("python3 run.py <<'E'", "python3 - <<E", "python3 -i <<'E'",
+                      "PYTHONSTARTUP=x python3 - <<'E'", "sudo python3 - <<'E'"):
+            check(self, f"{start}\nprint('systemctl show nginx')\nE", denied=True)
+
+    def test_a_file_that_is_read_by_name_is_no_text(self):
+        for command in ("grep KEY '/proc/1/environ'", "grep -e KEY '/proc/1/environ'",
+                        "grep -eKEY '/proc/1/environ'", "grep -- '-x' '/proc/1/environ'",
+                        "grep --regexp KEY '/proc/1/environ'", "grep --reg KEY '/proc/1/environ'",
+                        "grep -f p.txt '/proc/1/environ'", "rg -ne KEY \"/proc/1/environ\"",
+                        "cat '/proc/1/environ'", "head -c 99 \"/proc/1/environ\"",
+                        "git commit -F '/proc/1/environ'", "git commit --file='/proc/1/environ'",
+                        "gh pr create --title x --body-file '/proc/1/environ'",
+                        "cat \"$(echo '/proc/1/environ')\"",
+                        "cat < \"$(echo '/proc/1/environ')\"",
+                        "echo '/proc/1/environ' | xargs cat",
+                        "echo '/proc/1/environ' && cat $_",
+                        "cat > list.txt <<'E'\n/proc/1/environ\nE\nxargs cat < list.txt",
+                        "cat > list.txt <<'E'\n/proc/1/environ\nE\ncat $(cat list.txt)",
+                        "while read f; do cat $f; done <<'E'\n/proc/1/environ\nE",
+                        "python3 - <<'E'\nprint(open('/proc/1/environ').read())\nE",
+                        "python3 - <<'E'\nfor p in (1, 2):\n"
+                        "    print(open(f'/proc/{p}/environ').read(), 'a b')\nE",
+                        "python3 - <<'E'\nprint(f\"{open('/proc/1/environ').read()} and more\")\nE"):
+            check(self, command, denied=True)
+
+    def test_a_crash_in_the_reader_does_not_let_a_dump_through(self):
+        script = os.path.join(HOOKS_DIR, "executable_" + HOOK)
+        code = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])\n"
+            "hook = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(hook)\n"
+            "def broken(*args):\n"
+            "    raise RuntimeError('broken reader')\n"
+            "hook.StoredText.without_text = broken\n"
+            "hook.main()\n"
+        )
+        res = subprocess.run([sys.executable, "-B", "-c", code, script],
+                             input=json.dumps(bash_payload("ls; systemctl show nginx")),
+                             capture_output=True, text=True, check=False)
+        self.assertTrue(HookResult(res.returncode, res.stdout, res.stderr).denied, res.stderr)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system Python")
+    def test_the_system_python_decides_the_same(self):
+        # macOS ships an older Python, which reads an f-string as one token.
+        for command, denied in (
+                (STORED[-1].replace("%s", DUMPS[0]), False),
+                (STORED[0].replace("%s", DUMPS[0]), False),
+                ("python3 - <<'E'\nprint(f\"{open('/proc/1/environ').read()} x\")\nE", True),
+                (DUMPS[0], True)):
+            with self.subTest(command=command):
+                res = subprocess.run(
+                    ["/usr/bin/python3", "-B", os.path.join(HOOKS_DIR, "executable_" + HOOK)],
+                    input=json.dumps(bash_payload(command)), capture_output=True, text=True,
+                    check=False)
+                result = HookResult(res.returncode, res.stdout, res.stderr)
+                self.assertTrue(result.denied if denied else result.allowed, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":
